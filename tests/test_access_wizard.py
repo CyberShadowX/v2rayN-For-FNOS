@@ -71,7 +71,7 @@ class WizardTests(unittest.TestCase):
             init_state.wizard_password({init_state.WIZARD_PASSWORD: "abc"})
 
     def test_first_install_writes_open_or_password_credentials(self):
-        with tempfile.TemporaryDirectory(dir=ROOT / "work") as temporary:
+        with tempfile.TemporaryDirectory() as temporary:
             for value, expected_open in (("", True), ("1234", False)):
                 ui = Path(temporary) / ("open" if expected_open else "password")
                 ui.mkdir()
@@ -88,7 +88,7 @@ class WizardTests(unittest.TestCase):
                     self.assertTrue(C.verify_password(config, "1234"))
 
     def test_report_reaches_the_app_center_dialog(self):
-        with tempfile.TemporaryDirectory(dir=ROOT / "work") as temporary:
+        with tempfile.TemporaryDirectory() as temporary:
             log = Path(temporary) / "dialog.log"
             with patch.dict(os.environ, {"TRIM_TEMP_LOGFILE": str(log)}), patch("sys.stderr"):
                 tool.report("访问设置未完成：fixture")
@@ -97,7 +97,7 @@ class WizardTests(unittest.TestCase):
                              ["访问设置未完成：fixture", "访问密码不符合要求：fixture"])
 
     def test_tool_identifies_the_app_from_its_install_directory(self):
-        with tempfile.TemporaryDirectory(dir=ROOT / "work") as temporary:
+        with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)
             (base / "package.json").write_text(json.dumps({"app": "clash"}), encoding="utf-8")
             self.assertEqual(tool.app_from_base(base), "clash")

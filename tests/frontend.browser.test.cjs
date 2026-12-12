@@ -385,7 +385,7 @@ test('open access enters directly, hides login controls and can set a short pass
   await page.locator('#password').fill('1234')
   await page.locator('#login-submit').click()
   await confirm('off')
-  assert.equal(await page.locator('#logout').isHidden(), false)
+  await page.waitForFunction(() => !document.getElementById('logout').hidden)
 })
 
 test('a password app switches to open access after confirmation and re-enters without login', async () => {
