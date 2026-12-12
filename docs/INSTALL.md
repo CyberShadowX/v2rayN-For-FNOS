@@ -2,7 +2,7 @@
 
 [返回首页](../README.md) · [使用指南](USER_GUIDE.md) · [访问密码](ACCESS.md)
 
-本指南适用于 **v2rayN For FNOS v1.0.6**，manifest 最低 fnOS 声明为 1.2.1010，本轮实测 fnOS 1.2.1011 / Debian 12 / x86_64。具体平台验收范围见[验证说明](VALIDATION.md)。
+本指南适用于 **v2rayN For FNOS v1.0.7**，manifest 最低 fnOS 声明为 1.2.1010，本轮实测 fnOS 1.2.1202 / Debian 12 / x86_64。具体平台验收范围见[验证说明](VALIDATION.md)。
 
 ## 安装前准备
 
@@ -15,20 +15,20 @@
 
 ## 下载并校验
 
-1. 打开 [v1.0.6 发布页](https://github.com/CyberShadowX/v2rayN-For-FNOS/releases/tag/v1.0.6)。
-2. 下载 `fnv2rayn-1.0.6-x86.fpk` 和 `SHA256SUMS.txt`。
+1. 打开 [v1.0.7 发布页](https://github.com/CyberShadowX/v2rayN-For-FNOS/releases/tag/v1.0.7)。
+2. 下载 `fnv2rayn-1.0.7-x86.fpk` 和 `SHA256SUMS.txt`。
 3. 计算 SHA-256，与清单中同名文件核对。
 
 Windows PowerShell：
 
 ```powershell
-Get-FileHash -Algorithm SHA256 ./fnv2rayn-1.0.6-x86.fpk
+Get-FileHash -Algorithm SHA256 ./fnv2rayn-1.0.7-x86.fpk
 ```
 
 Linux：
 
 ```bash
-sha256sum ./fnv2rayn-1.0.6-x86.fpk
+sha256sum ./fnv2rayn-1.0.7-x86.fpk
 ```
 
 ## 在飞牛中安装
@@ -46,11 +46,11 @@ sha256sum ./fnv2rayn-1.0.6-x86.fpk
 https://<NAS地址>:18111/
 ```
 
-应用在安装设备上生成自签名证书和独立访问密码。先核对自己的 NAS 地址，再处理浏览器证书提示。
+应用在安装设备上生成自签名证书。先核对自己的 NAS 地址，再处理浏览器证书提示。
 
-访问资料位于该应用的 `var/private/access.txt`，由 NAS 管理员以相应权限读取。没有通用默认密码；两个应用分别生成自己的密码，与 NAS 管理账号密码不同。读取、保存、网页改密和忘记密码的处理见[密码指南](ACCESS.md)。
+安装向导中的「访问密码」可以留空，留空即免密码；也可以填写 4–128 个字符的密码。两个应用分别设置，与 NAS 管理账号无关。免密码只接受局域网或 Tailscale 设备直接访问。
 
-旧安装的密码、节点与配置在升级时保留。卸载重装是否保留取决于 fnOS 的数据保留选择和实际目录，见[保留规则](ACCESS.md#更新重装与卸载)。
+从旧版本升级时保留原有密码、节点与配置；想改为免密码或换成自己的密码，在飞牛「应用设置」中操作即可。卸载重装是否保留取决于 fnOS 的数据保留选择，见[保留规则](ACCESS.md#更新重装与卸载)。
 
 ## 导入并启用网络
 

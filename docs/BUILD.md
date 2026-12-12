@@ -2,7 +2,7 @@
 
 [返回首页](../README.md) · [第三方来源](THIRD_PARTY.md)
 
-两个公开仓库使用相同的封装框架和测试集，分别通过 `publication.json` 选择默认应用。本仓库默认目标为 **`v2rayn`**，输出 `fnv2rayn-1.0.6-x86.fpk`。
+两个公开仓库使用相同的封装框架和测试集，分别通过 `publication.json` 选择默认应用。本仓库默认目标为 **`v2rayn`**，输出 `fnv2rayn-1.0.7-x86.fpk`。
 
 ## 构建环境
 

@@ -42,3 +42,4 @@ a:focus-visible{outline:3px solid #abc4ff;outline-offset:3px;border-radius:3px}
   .state-label{max-width:130px;text-align:right;line-height:1.5}
 }
 @media(prefers-reduced-motion:reduce){.switch-thumb,.switch-track{transition:none}.switch-progress{animation:none}}
+#open-access{margin-top:8px}

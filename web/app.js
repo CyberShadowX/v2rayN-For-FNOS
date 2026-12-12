@@ -65,7 +65,7 @@ async function api(path, { method = 'GET', body, allowUnauthorized = false, time
   } finally { clearTimeout(timer) }
   if (response.status === 401 && !allowUnauthorized) {
     // A late response for an old session must not log out a newly signed-in one.
-    if (session === requestSession) showLogin('登录已过期，请重新登录')
+    if (session === requestSession) expire('登录已过期，请重新登录')
     const error = new Error('登录已过期，请重新登录')
     error.authExpired = true
     throw error
@@ -99,9 +99,36 @@ function showLogin(notice = '') {
   updateControls()
 }
 
+function expire(notice) {
+  // Open access has no login form: a new session is issued again without a password.
+  const open = Boolean(session?.open_access)
+  showLogin(notice)
+  if (open) bootstrap(notice)
+}
+
+async function bootstrap(notice = '') {
+  try {
+    const result = await api('/api/session', { allowUnauthorized: true })
+    setIdentity(result)
+    if (result.authenticated) await enterWorkspace()
+    else { if (notice) $('login-notice').textContent = notice; updateControls() }
+  } catch (_) { $('login-error').textContent = '无法连接应用，请刷新页面重试' }
+}
+
+function renderAccess() {
+  const open = Boolean(session?.open_access)
+  $('access-note').textContent = open
+    ? '当前免密码：在局域网和 Tailscale 内直接打开，公网访问始终被拒绝；经 NAS 本机、容器或反向代理转发的访问不被接受。需要时可在下面设置一个密码。'
+    : '当前需要访问密码。可在下面修改密码，或改为免密码。'
+  $('current-password-field').hidden = open
+  $('open-access').hidden = open
+  $('logout').hidden = open
+}
+
 async function enterWorkspace() {
   session = await api('/api/session')
   setIdentity(session)
+  renderAccess()
   status = {}
   statusFresh = false
   statusEpoch++
@@ -154,7 +181,8 @@ function updateControls() {
   $('network-toggle').setAttribute('aria-disabled', String($('network-toggle').disabled))
   $('status-refresh').disabled = statusReaders > 0 || busyAction === 'password' || !session
   $('logout').disabled = Boolean(busyAction)
-  $('password-submit').textContent = busyAction === 'password' ? '正在修改…' : '修改访问密码'
+  $('password-submit').textContent = busyAction === 'password' ? '正在保存…'
+    : session?.open_access ? '设置访问密码' : '修改访问密码'
   for (const input of $('password-form').querySelectorAll('input')) input.disabled = busyAction === 'password'
   $('import-format').disabled = busyAction === 'import' || !identity
   $('import-content').disabled = busyAction === 'import'
@@ -374,25 +402,28 @@ $('password-form').addEventListener('submit', async (event) => {
   event.preventDefault()
   if (!session || busyAction || status.updating) return
   $('password-error').textContent = ''
+  const open = Boolean(session.open_access)
   const current = $('current-password').value
   const next = $('new-password').value
   const confirmation = $('confirm-password').value
   let error = ''
-  if (!current) error = '请填写当前访问密码'
-  else if (Array.from(next).length < 12 || Array.from(next).length > 128 || new TextEncoder().encode(next).length > 512) error = '新密码需要 12–128 个字符，且不超过 512 UTF-8 字节'
+  if (!open && !current) error = '请填写当前访问密码'
+  else if (!next.trim() || Array.from(next).length < 4 || Array.from(next).length > 128 || new TextEncoder().encode(next).length > 512) error = '新密码需要 4–128 个字符'
   else if (/[\u0000-\u001f\u007f-\u009f]/u.test(next)) error = '新密码不能包含控制字符'
   else if (next !== confirmation) error = '两次新密码不一致'
-  else if (next === current) error = '新密码不能与当前密码相同'
+  else if (!open && next === current) error = '新密码不能与当前密码相同'
   if (error) { $('password-error').textContent = error; return }
   const actor = session
   busyAction = 'password'
   statusEpoch++
   updateControls()
   try {
-    const result = await api('/api/password', { method: 'POST', body: { current_password: current, new_password: next, confirm_password: confirmation }, timeout: 30000 })
+    const body = { mode: 'password', new_password: next, confirm_password: confirmation }
+    if (!open) body.current_password = current
+    const result = await api('/api/password', { method: 'POST', body, timeout: 30000 })
     if (session && session !== actor) return
     if (!result.ok || !result.reauthenticate) throw new Error('密码修改结果未确认，请重新登录确认')
-    showLogin('访问密码已更新，请使用新密码登录。')
+    showLogin(open ? '访问密码已设置，请使用新密码登录。' : '访问密码已更新，请使用新密码登录。')
   } catch (cause) {
     if (session && session !== actor) return
     $('current-password').value = ''
@@ -405,8 +436,31 @@ $('password-form').addEventListener('submit', async (event) => {
   }
 })
 
-api('/api/session', { allowUnauthorized: true }).then(async (result) => {
-  setIdentity(result)
-  if (result.authenticated) await enterWorkspace()
-  else updateControls()
-}).catch(() => { $('login-error').textContent = '无法连接应用，请刷新页面重试' })
+$('open-access').addEventListener('click', async () => {
+  if (!session || session.open_access || busyAction || status.updating) return
+  $('password-error').textContent = ''
+  const current = $('current-password').value
+  if (!current) { $('password-error').textContent = '请先填写当前访问密码'; return }
+  if (!window.confirm('改为免密码后，局域网和 Tailscale 内的设备都能直接打开本应用（公网仍被拒绝；经 NAS 本机、容器或反向代理转发的访问也不被接受）。确定吗？')) return
+  const actor = session
+  busyAction = 'password'
+  statusEpoch++
+  updateControls()
+  try {
+    const result = await api('/api/password', { method: 'POST', body: { mode: 'open', current_password: current }, timeout: 30000 })
+    if (session && session !== actor) return
+    if (!result.ok || !result.open_access) throw new Error('访问设置结果未确认，请刷新页面')
+    busyAction = ''
+    showLogin()
+    await bootstrap()
+    toast('已改为免密码访问')
+  } catch (cause) {
+    if (session && session !== actor) return
+    $('current-password').value = ''
+    if (session) $('password-error').textContent = cause.message
+  } finally {
+    if (session === actor || !session) { busyAction = ''; updateControls() }
+  }
+})
+
+bootstrap()

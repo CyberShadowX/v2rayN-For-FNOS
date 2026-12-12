@@ -28,7 +28,8 @@ function status(changes = {}) {
 }
 
 function session() {
-  return { authenticated: fixture.authenticated, app: fixture.app,
+  if (fixture.open) fixture.authenticated = true
+  return { authenticated: fixture.authenticated, app: fixture.app, open_access: Boolean(fixture.open),
     title: fixture.app === 'v2rayn' ? 'v2rayN' : 'Clash Verge Rev',
     ...(fixture.authenticated ? { csrf: 'browser-fixture-csrf', vnc_password: 'fixture8' } : {}) }
 }
@@ -77,11 +78,17 @@ before(async () => {
       fixture.posts.push({ action: url.pathname, value })
       if (url.pathname === '/api/password') {
         if (fixture.onPassword) { await fixture.onPassword(value, response); return }
-        assert.equal(value.current_password, fixture.password)
+        if (fixture.open) assert.equal(value.current_password, undefined)
+        else assert.equal(value.current_password, fixture.password)
+        if (value.mode === 'open') {
+          fixture.open = true
+          json(response, { ok: true, reauthenticate: true, open_access: true }); return
+        }
         assert.equal(value.new_password, value.confirm_password)
         fixture.password = value.new_password
+        fixture.open = false
         fixture.authenticated = false
-        json(response, { ok: true, reauthenticate: true }); return
+        json(response, { ok: true, reauthenticate: true, open_access: false }); return
       }
       if (url.pathname === '/api/logout') { fixture.authenticated = false; json(response, { ok: true }); return }
       if (['/api/network_on', '/api/network_off'].includes(url.pathname)) {
@@ -335,10 +342,10 @@ test('password validation preserves spaces and successful change clears fields a
   await open()
   await page.locator('#access-settings summary').click()
   await page.locator('#current-password').fill(fixture.password)
-  await page.locator('#new-password').fill('too-short')
-  await page.locator('#confirm-password').fill('too-short')
+  await page.locator('#new-password').fill('abc')
+  await page.locator('#confirm-password').fill('abc')
   await page.locator('#password-submit').click()
-  assert.match(await page.locator('#password-error').innerText(), /12–128/)
+  assert.match(await page.locator('#password-error').innerText(), /4–128/)
   assert.equal(fixture.posts.length, 0)
   const next = '  测试用的新访问密码 2026  '
   await page.locator('#new-password').fill(next)
@@ -358,6 +365,58 @@ test('password validation preserves spaces and successful change clears fields a
   await confirm('off')
 })
 
+test('open access enters directly, hides login controls and can set a short password', async () => {
+  fixture.open = true
+  await open()
+  assert.equal(await page.locator('#login').isHidden(), true)
+  assert.equal(await page.locator('#logout').isHidden(), true)
+  await page.locator('#access-settings summary').click()
+  assert.match(await page.locator('#access-note').innerText(), /免密码/)
+  assert.equal(await page.locator('#current-password-field').isHidden(), true)
+  assert.equal(await page.locator('#open-access').isHidden(), true)
+  assert.equal(await page.locator('#password-submit').innerText(), '设置访问密码')
+  await screenshot('open-access-settings')
+  await page.locator('#new-password').fill('1234')
+  await page.locator('#confirm-password').fill('1234')
+  await page.locator('#password-submit').click()
+  await page.waitForFunction(() => !document.getElementById('login').hidden && document.getElementById('login-notice').textContent.includes('已设置'))
+  assert.equal(fixture.password, '1234')
+  assert.deepEqual(Object.keys(fixture.posts.at(-1).value).sort(), ['confirm_password', 'mode', 'new_password'])
+  await page.locator('#password').fill('1234')
+  await page.locator('#login-submit').click()
+  await confirm('off')
+  assert.equal(await page.locator('#logout').isHidden(), false)
+})
+
+test('a password app switches to open access after confirmation and re-enters without login', async () => {
+  await open()
+  await page.locator('#access-settings summary').click()
+  assert.match(await page.locator('#access-note').innerText(), /需要访问密码/)
+  await screenshot('password-access-settings')
+  await page.locator('#open-access').click()
+  assert.match(await page.locator('#password-error').innerText(), /当前访问密码/)
+  assert.equal(fixture.posts.length, 0)
+  page.once('dialog', (dialog) => dialog.accept())
+  await page.locator('#current-password').fill(fixture.password)
+  await page.locator('#open-access').click()
+  await page.waitForFunction(() => document.getElementById('toast').textContent.includes('免密码'))
+  assert.equal(fixture.posts.at(-1).value.mode, 'open')
+  assert.equal(await page.locator('#workspace').isHidden(), false)
+  assert.equal(await page.locator('#logout').isHidden(), true)
+})
+
+test('an expired session in open access is renewed without showing the login form', async () => {
+  fixture.open = true
+  await open()
+  fixture.expireOnce = true
+  fixture.onStatus = async (request, response) => {
+    if (fixture.expireOnce) { fixture.expireOnce = false; json(response, { error: '请先登录' }, 401); return true }
+    return false
+  }
+  await page.clock.runFor(4100)
+  await page.waitForFunction(() => !document.getElementById('workspace').hidden && document.getElementById('login').hidden)
+})
+
 test('mobile controls and offline mode/password help remain readable without horizontal overflow', async () => {
   await page.setViewportSize({ width: 390, height: 844 })
   await open()
@@ -368,7 +427,8 @@ test('mobile controls and offline mode/password help remain readable without hor
   await screenshot('mobile-controls-fixture')
   await page.goto(base + '/help')
   assert.match(await page.locator('body').innerText(), /V4 是路由规则版本/)
-  assert.match(await page.locator('#access').innerText(), /private\/access.txt/)
+  assert.match(await page.locator('#access').innerText(), /应用设置/)
+  assert.match(await page.locator('#access').innerText(), /免密码/)
   assert.match(await page.locator('#access').innerText(), /reset_portal_password.py/)
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true)
 })

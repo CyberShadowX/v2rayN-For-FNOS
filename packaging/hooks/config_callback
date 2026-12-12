@@ -1,0 +1,6 @@
+#!/bin/bash
+set -eu
+# fnOS "应用设置": an empty password field selects open access (LAN/Tailscale only).
+# The running portal notices the new credentials within seconds; no restart is needed.
+python3 "${TRIM_APPDEST}/tools/reset_portal_password.py" --base "$TRIM_APPDEST" --var "$TRIM_PKGVAR" --from-wizard
+exit 0

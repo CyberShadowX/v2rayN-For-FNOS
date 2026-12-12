@@ -365,6 +365,10 @@ class Supervisor:
             if action=='change_password':
                 from runtime.credentials import change_password
                 return change_password(self.var,self.app,request.get('current_password'),request.get('new_password'),expected_revision=request.get('expected_revision'))
+            if action=='set_access':
+                # new_password None switches to open access; the portal already checked the session.
+                from runtime.credentials import set_access
+                return set_access(self.var,self.app,request.get('current_password'),request.get('new_password'),expected_revision=request.get('expected_revision'))
             if action=='update':
                 self.updating=True;threading.Thread(target=self.update_job,args=(bool(request.get('force',False)),)).start();return {'updating':True,'message':'已开始更新'}
             if action=='restart':

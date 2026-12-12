@@ -13,6 +13,7 @@ import json
 from pathlib import Path
 import secrets
 import ssl
+import subprocess
 import sys
 import time
 from urllib.parse import urlsplit
@@ -20,10 +21,44 @@ from urllib.parse import urlsplit
 from aiohttp import WSMsgType, web
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from runtime.credentials import (CredentialError, credential_revision, read_portal_config,
+from runtime.credentials import (CredentialError, credential_revision, is_open, read_portal_config,
                                  validate_current_password, validate_new_password)
 
-SESSION_SECONDS = 8 * 60 * 60
+# Users open these apps from phones and several computers; a month avoids constant re-login.
+SESSION_SECONDS = 30 * 24 * 60 * 60
+MAX_SESSIONS = 64
+# Open access must not trust traffic that this NAS forwards itself (reverse proxies, tunnels,
+# Docker port publishing) or that comes from local containers: such requests can originate on
+# the internet. Those peers are the NAS's own addresses and container/virtual bridge subnets.
+LOCAL_SCAN_SECONDS = 30
+VIRTUAL_PREFIXES = ('docker', 'br-', 'veth', 'virbr', 'lxc', 'cni', 'flannel', 'podman', 'vnet', 'kube')
+
+
+def local_networks(run=subprocess.run) -> tuple:
+    networks = {ipaddress.ip_network('127.0.0.0/8'), ipaddress.ip_network('::1/128')}
+    try:
+        result = run(['ip', '-j', 'address', 'show'], capture_output=True, text=True, timeout=5, check=True)
+        interfaces = json.loads(result.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError):
+        # Unknown layout: only loopback can be identified; the private-range peer check still applies.
+        return tuple(networks)
+    for interface in interfaces if isinstance(interfaces, list) else []:
+        if not isinstance(interface, dict):
+            continue
+        name = str(interface.get('ifname', ''))
+        virtual = name.startswith(VIRTUAL_PREFIXES)
+        for entry in interface.get('addr_info', []) if isinstance(interface.get('addr_info'), list) else []:
+            if not isinstance(entry, dict):
+                continue
+            try:
+                address = ipaddress.ip_address(str(entry.get('local', '')).split('%', 1)[0])
+                prefix = int(entry.get('prefixlen', address.max_prefixlen))
+            except (ValueError, TypeError):
+                continue
+            networks.add(ipaddress.ip_network(f'{address}/{address.max_prefixlen}'))
+            if virtual:
+                networks.add(ipaddress.ip_network(f'{address}/{prefix}', strict=False))
+    return tuple(networks)
 MAX_IMPORT_BYTES = 1024 * 1024
 MAX_CONTROL_REPLY = 128 * 1024
 WEB_ROOT = Path(__file__).resolve().parent.parent / "web"
@@ -78,6 +113,8 @@ class Portal:
         self.password_lock = asyncio.Lock()
         self.password_attempts: deque = deque()
         self.auth_revision = credential_revision(config)
+        self.open_access = is_open(config)
+        self.local_scan = None
         self.vnc_connections = 0
 
     async def sync_credentials(self):
@@ -94,6 +131,7 @@ class Portal:
                 self.password_hash = bytes.fromhex(config["password_hash"])
                 self.vnc_password = config["vnc_password"]
                 self.auth_revision = revision
+                self.open_access = is_open(config)
                 await self.drop_all_sessions()
                 self.attempts.clear()
                 self.password_attempts.clear()
@@ -184,9 +222,59 @@ class Portal:
                 with suppress(OSError, ConnectionError):
                     await writer.wait_closed()
 
+    def local_peer_networks(self) -> tuple:
+        now = time.monotonic()
+        if self.local_scan is None or now - self.local_scan[0] > LOCAL_SCAN_SECONDS:
+            self.local_scan = (now, local_networks())
+        return self.local_scan[1]
+
+    def open_peer_ok(self, request: web.Request) -> bool:
+        """Open access: a direct LAN/Tailscale browser, never this NAS, a container or another site."""
+        if request.headers.get('Sec-Fetch-Site') not in (None, 'same-origin', 'none'):
+            return False
+        try:
+            peer = ipaddress.ip_address((request.remote or '').split('%', 1)[0])
+            if isinstance(peer, ipaddress.IPv6Address) and peer.ipv4_mapped:
+                peer = peer.ipv4_mapped
+        except ValueError:
+            return False
+        return not any(peer.version == network.version and peer in network for network in self.local_peer_networks())
+
+    def open_refused(self) -> web.Response:
+        return web.json_response({'authenticated': False, 'app': self.app_id, 'title': self.title, 'open_access': True,
+                                  'error': '免密码只允许局域网或 Tailscale 设备直接打开；经 NAS 转发、反向代理或容器访问时，请先设置访问密码'},
+                                 status=403)
+
+    def publish_session(self, response: web.Response) -> Session:
+        """Create a session and set its cookie. Callers must not await in between checks and this."""
+        if len(self.sessions) >= MAX_SESSIONS:
+            # Expired or forgotten browsers: retire the oldest instead of locking the owner out.
+            oldest = min(self.sessions, key=lambda token: self.sessions[token].expires)
+            session = self.sessions.pop(oldest)
+            for socket in list(session.sockets):
+                asyncio.ensure_future(socket.close(code=1008, message=b"Session ended"))
+        token = secrets.token_urlsafe(32)
+        session = Session(csrf=secrets.token_urlsafe(32), expires=time.monotonic() + SESSION_SECONDS)
+        self.sessions[token] = session
+        response.set_cookie(self.cookie_name, token, max_age=SESSION_SECONDS, httponly=True,
+                            secure=True, samesite="Strict", path="/")
+        return session
+
+    def session_body(self, session: Session) -> dict:
+        return {"authenticated": True, "app": self.app_id, "title": self.title, "open_access": self.open_access,
+                "csrf": session.csrf, "vnc_password": self.vnc_password}
+
     async def login(self, request: web.Request) -> web.Response:
         self.require_origin(request)
         await self.sync_credentials()
+        if self.open_access:
+            if not self.open_peer_ok(request):
+                return self.open_refused()
+            session = self.session(request)
+            response = web.json_response({})
+            session = session or self.publish_session(response)
+            response.text = json.dumps(self.session_body(session))
+            return response
         peer = request.remote or "unknown"
         now = time.monotonic()
         # Bound dictionary growth even when untrusted peers rotate addresses.
@@ -233,15 +321,10 @@ class Portal:
         if self.auth_revision != revision or not hmac.compare_digest(candidate, self.password_hash):
             return web.json_response({"error": "访问密码已变更，请重新登录"}, status=401)
         self.attempts.pop(peer, None)
-        if len(self.sessions) >= 64:
-            return web.json_response({"error": "登录会话较多，请关闭不用的页面后再试"}, status=429)
-        token = secrets.token_urlsafe(32)
-        session = Session(csrf=secrets.token_urlsafe(32), expires=now + SESSION_SECONDS)
-        self.sessions[token] = session
-        response = web.json_response({"authenticated": True, "csrf": session.csrf,
-                                      "app": self.app_id, "title": self.title})
-        response.set_cookie(self.cookie_name, token, max_age=SESSION_SECONDS, httponly=True,
-                            secure=True, samesite="Strict", path="/")
+        response = web.json_response({})
+        session = self.publish_session(response)
+        response.text = json.dumps({"authenticated": True, "csrf": session.csrf, "open_access": False,
+                                    "app": self.app_id, "title": self.title})
         return response
 
     async def drop_session(self, token: str) -> None:
@@ -252,6 +335,7 @@ class Portal:
                     await asyncio.wait_for(socket.close(code=1008, message=b"Session ended"), timeout=2)
 
     async def change_password(self, request: web.Request) -> web.Response:
+        """Set or replace the password, or switch to open access (``"mode": "open"``)."""
         self.require_mutation(request)
         if request.content_length is not None and request.content_length > 4096:
             return web.json_response({"error": "密码请求过长"}, status=400)
@@ -262,14 +346,27 @@ class Portal:
                 if len(raw) > 4096:
                     raise CredentialError("密码请求过长")
             body = json.loads(raw)
-            if not isinstance(body, dict) or set(body) != {"current_password", "new_password", "confirm_password"}:
-                raise CredentialError("请填写当前密码、新密码及确认密码")
-            current = validate_current_password(body["current_password"])
-            new_password = validate_new_password(body["new_password"])
-            if new_password != body["confirm_password"]:
-                raise CredentialError("两次输入的新密码不一致")
+            if not isinstance(body, dict):
+                raise CredentialError("请填写新密码及确认密码")
+            mode = body.get("mode", "password")
+            allowed = {"mode", "current_password"} if mode == "open" else {"mode", "current_password", "new_password", "confirm_password"}
+            if mode not in ("open", "password") or not set(body) <= allowed:
+                raise CredentialError("请填写新密码及确认密码")
+            current = body.get("current_password")
+            if self.open_access:
+                current = None  # nothing to prove without a password
+            else:
+                current = validate_current_password(current)
+            if mode == "open":
+                new_password = None
+            else:
+                if "new_password" not in body or "confirm_password" not in body:
+                    raise CredentialError("请填写新密码及确认密码")
+                new_password = validate_new_password(body["new_password"])
+                if new_password != body["confirm_password"]:
+                    raise CredentialError("两次输入的新密码不一致")
         except (CredentialError, ValueError, UnicodeError) as error:
-            message = str(error) if isinstance(error, CredentialError) else "请填写当前密码、新密码及确认密码"
+            message = str(error) if isinstance(error, CredentialError) else "请填写新密码及确认密码"
             return web.json_response({"error": message}, status=400)
         if self.password_lock.locked():
             return web.json_response({"error": "另一个密码操作正在进行，请稍后重试"}, status=409)
@@ -284,15 +381,17 @@ class Portal:
                                          headers={"Retry-After": "300"})
             self.password_attempts.append(now)
             previous = self.auth_revision
+            if new_password is None and self.open_access:
+                return web.json_response({"ok": True, "reauthenticate": False, "open_access": True})
             try:
-                result = await self.supervisor("change_password", timeout=30, current_password=current,
+                result = await self.supervisor("set_access", timeout=30, current_password=current,
                                                new_password=new_password, expected_revision=previous)
             finally:
                 # Even an interrupted response may have committed a reset.
                 await self.sync_credentials()
             if result.get("ok") is not True or self.auth_revision == previous:
                 raise SupervisorError("密码服务尚未确认修改，请重新核对登录状态")
-            response = web.json_response({"ok": True, "reauthenticate": True})
+            response = web.json_response({"ok": True, "reauthenticate": True, "open_access": self.open_access})
             # Debian 12 ships aiohttp 3.8, whose del_cookie only accepts path
             # and domain. Expire with set_cookie to retain our security flags
             # across supported aiohttp versions.
@@ -312,10 +411,19 @@ class Portal:
 
     async def session_info(self, request: web.Request) -> web.Response:
         session = self.session(request)
+        if session is None and self.open_access:
+            if not self.open_peer_ok(request):
+                return self.open_refused()
+            # Open access: every LAN/Tailscale browser gets a session without a password.
+            # The cookie and CSRF token still protect actions against other websites.
+            response = web.json_response({})
+            session = self.publish_session(response)
+            response.text = json.dumps(self.session_body(session))
+            return response
         if session is None:
-            return web.json_response({"authenticated": False, "app": self.app_id, "title": self.title}, status=401)
-        return web.json_response({"authenticated": True, "app": self.app_id, "title": self.title,
-                                  "csrf": session.csrf, "vnc_password": self.vnc_password})
+            return web.json_response({"authenticated": False, "app": self.app_id, "title": self.title,
+                                      "open_access": False}, status=401)
+        return web.json_response(self.session_body(session))
 
     async def status(self, request: web.Request) -> web.Response:
         self.require_session(request)

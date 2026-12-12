@@ -33,12 +33,33 @@ class PasswordValueTests(unittest.TestCase):
         self.assertTrue(C.verify_password(value, OLD))
         with self.assertRaises(C.CredentialError):C.validate_new_password(OLD)
 
+    def test_short_memorable_password_is_accepted(self):
+        for value in ("1234", "abcd", "家里密码", "a" * 128):
+            self.assertEqual(C.validate_new_password(value), value)
+
+    def test_open_mode_changes_fingerprint_and_rejects_non_boolean_flag(self):
+        closed = config(); opened = copy.deepcopy(closed); opened["open_access"] = True
+        self.assertTrue(C.is_open(opened)); self.assertFalse(C.is_open(closed))
+        self.assertNotEqual(C.credential_revision(closed), C.credential_revision(opened))
+        for value in ("true", 1, None):
+            broken = copy.deepcopy(closed); broken["open_access"] = value
+            with self.subTest(value=value), self.assertRaises(C.CredentialError):C.validate_config(broken)
+
+    def test_new_credentials_for_open_access_hide_no_usable_password(self):
+        opened = C.new_credentials(config(), None)
+        self.assertTrue(opened["open_access"]); self.assertTrue(opened["retained_future_setting"])
+        self.assertFalse(C.verify_password(opened, OLD))
+        closed = C.new_credentials(opened, NEW)
+        self.assertFalse(closed["open_access"]); self.assertTrue(C.verify_password(closed, NEW))
+        self.assertIn("免密码", C.access_record("v2rayn", None).decode())
+        self.assertNotIn("Password:", C.access_record("v2rayn", None).decode())
+
     def test_new_password_supports_unicode_and_spaces_without_trimming(self):
         value = "  测试访问密码与空格保留  "
         self.assertEqual(C.validate_new_password(value), value)
 
     def test_new_password_rejects_controls_overlong_and_empty_values(self):
-        for value in (None, "a" * 11, "a" * 129, " " * 12, "new-password\n", "new-password\0", "new-password\x7f", "\ud800" * 12):
+        for value in (None, "", "abc", "a" * 129, " " * 12, "new-password\n", "new-password\0", "new-password\x7f", "\ud800" * 12):
             with self.subTest(shape=type(value).__name__), self.assertRaises(C.CredentialError):C.validate_new_password(value)
 
     def test_wrong_password_and_unknown_app_do_not_echo_inputs(self):
@@ -82,7 +103,7 @@ class CredentialStorageTests(unittest.TestCase):
         self.assertEqual((self.ui/"tls.crt").read_text(),"fixture-cert")
 
     def test_rotation_persists_new_password_updates_root_record_and_preserves_profile(self):
-        result=self.rotate();self.assertEqual(result,{"ok":True,"reauthenticate":True})
+        result=self.rotate();self.assertEqual(result,{"ok":True,"reauthenticate":True,"open_access":False})
         updated=C.read_portal_config(self.config_path)
         self.assertTrue(C.verify_password(updated,NEW));self.assertFalse(C.verify_password(updated,OLD))
         self.assertTrue(updated["retained_future_setting"])
@@ -99,9 +120,35 @@ class CredentialStorageTests(unittest.TestCase):
                 self.rotate(current=current,**({"revision":revision} if revision else {}))
             self.assertEqual((self.config_path.read_bytes(),self.access.read_bytes()),original)
 
-    def test_same_password_is_rejected_even_for_admin_reset(self):
+    def test_same_password_is_rejected_on_web_but_settings_may_resubmit_it(self):
         C.reset_password(self.var,"v2rayn",NEW)
-        with self.assertRaises(C.CredentialError):C.reset_password(self.var,"v2rayn",NEW)
+        with self.assertRaises(C.CredentialError):self.rotate(current=NEW,new=NEW)
+        C.reset_password(self.var,"v2rayn",NEW)
+        self.assertTrue(C.verify_password(C.read_portal_config(self.config_path),NEW))
+
+    def test_settings_open_access_and_back_to_a_password(self):
+        result=C.reset_password(self.var,"v2rayn",None)
+        self.assertEqual(result,{"ok":True,"reauthenticate":True,"open_access":True})
+        opened=C.read_portal_config(self.config_path)
+        self.assertTrue(opened["open_access"]);self.assertFalse(C.verify_password(opened,OLD))
+        self.assertIn("免密码",self.access.read_text(encoding="utf-8"));self.assertNotIn(OLD,self.access.read_text(encoding="utf-8"))
+        self.assertEqual(C.reset_password(self.var,"v2rayn",None),{"ok":True,"reauthenticate":False,"open_access":True})
+        # Web: an open app sets a password without proving an old one.
+        revision=C.credential_revision(opened)
+        C.set_access(self.var,"v2rayn",None,"1234",expected_revision=revision)
+        closed=C.read_portal_config(self.config_path)
+        self.assertFalse(closed["open_access"]);self.assertTrue(C.verify_password(closed,"1234"))
+        self.assertIn("Password: 1234",self.access.read_text(encoding="utf-8"));self.assert_preserved()
+
+    def test_web_switch_to_open_access_requires_the_current_password(self):
+        revision=C.credential_revision(C.read_portal_config(self.config_path))
+        original=(self.config_path.read_bytes(),self.access.read_bytes())
+        for current in (None,"wrong-fixture-input"):
+            with self.subTest(current=current),self.assertRaises(C.CredentialError):
+                C.set_access(self.var,"v2rayn",current,None,expected_revision=revision)
+            self.assertEqual((self.config_path.read_bytes(),self.access.read_bytes()),original)
+        C.set_access(self.var,"v2rayn",OLD,None,expected_revision=revision)
+        self.assertTrue(C.read_portal_config(self.config_path)["open_access"])
 
     def test_admin_reset_requires_no_old_password_and_does_not_change_other_app(self):
         other=self.var/"other-app";other.mkdir();(other/"config").write_text("other application fixture")

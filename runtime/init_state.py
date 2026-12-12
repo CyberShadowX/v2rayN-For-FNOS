@@ -1,6 +1,5 @@
 """First-install state initialization. Credentials never enter the distributable."""
 import argparse
-import hashlib
 import ipaddress
 import json
 import os
@@ -13,7 +12,30 @@ import errno
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from runtime.credentials import recover_pending
+from runtime.credentials import (CredentialError, access_record, new_credentials, recover_pending,
+                                 validate_new_password)
+
+WIZARD_PASSWORD = 'wizard_portal_password'
+
+
+def wizard_password(environment=None):
+    """Install wizard value: empty/absent means open access, otherwise a validated password."""
+    value = (os.environ if environment is None else environment).get(WIZARD_PASSWORD)
+    if value in (None, ''):
+        return None
+    return validate_new_password(value)
+
+
+def report(message):
+    """fnOS shows TRIM_TEMP_LOGFILE to the user; the message never contains secrets."""
+    target = os.environ.get('TRIM_TEMP_LOGFILE')
+    if target:
+        try:
+            with open(target, 'a', encoding='utf-8') as stream:
+                stream.write(message + '\n')
+        except OSError:
+            pass
+    print(message, file=sys.stderr)
 
 
 def harden_runtime(base):
@@ -111,15 +133,14 @@ def initialize_user(ui,meta):
         control.symlink_to(ui.parent/'control'/'control.sock')
     # Do not persist a first-login password hash before TLS initialization can fail.
     ensure_tls_certificate(ui)
-    password=None
+    created=False;password=None
     if not config.exists():
-        password=os.environ.get('wizard_portal_password') or secrets.token_urlsafe(20)
-        salt=secrets.token_bytes(16)
-        values={'password_salt':salt.hex(),'password_hash':hashlib.scrypt(password.encode(),salt=salt,n=16384,r=8,p=1,dklen=32).hex(),
-                'vnc_password':secrets.token_urlsafe(8)[:8],'app':meta['app'],'title':meta['title']}
+        # Only a first install creates credentials. Upgrades and restarts keep the existing choice.
+        password=wizard_password()
+        values=new_credentials({'vnc_password':secrets.token_urlsafe(8)[:8],'app':meta['app'],'title':meta['title']},password)
         with config.open('x',encoding='utf-8') as f:json.dump(values,f)
-        config.chmod(0o600)
-    print(json.dumps({'password':password}))
+        config.chmod(0o600);created=True
+    print(json.dumps({'created':created,'password':password}))
 
 
 def initialize(base, var, user):
@@ -142,14 +163,19 @@ def initialize(base, var, user):
     if control.is_symlink():raise ValueError('Control directory cannot be a symlink')
     control.mkdir(exist_ok=True);control.chmod(0o710);os.chown(control,0,account.pw_gid)
     ui = var / 'ui'
+    try:
+        wizard_password()
+    except CredentialError as error:
+        report('访问密码不符合要求：' + str(error) + '。留空表示免密码。')
+        raise SystemExit(1) from None
     # Finish or roll back interrupted credential rotations before the portal
     # starts. Existing credentials and user profiles remain intact.
     recover_pending(var, meta['app'])
     result=subprocess.run(['runuser','-u',user,'--','python3',str(Path(__file__).resolve()),'--user-init','--base',str(base),'--var',str(var),'--user',user],check=True,capture_output=True,text=True)
-    password=json.loads(result.stdout)['password']
-    if password:
+    created=json.loads(result.stdout)
+    if created.get('created'):
         credentials = var / 'private' / 'access.txt'
-        credentials.write_text(meta['title']+'\nHTTPS port: '+str(meta['port'])+'\nPassword: '+password+'\n',encoding='utf-8')
+        credentials.write_bytes(access_record(meta['app'], created.get('password')))
         credentials.chmod(0o600)
 
 

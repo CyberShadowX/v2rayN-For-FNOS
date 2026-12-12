@@ -110,7 +110,7 @@ class CertificateStateTests(unittest.TestCase):
         self.assertEqual(key.read_bytes(),b'existing fixture key')
         self.assertEqual(certificate.read_bytes(),b'existing fixture certificate')
         self.assertEqual(portal.read_bytes(),b'{"password_hash":"fixture hash"}')
-        self.assertEqual(json.loads(output.getvalue()),{'password':None})
+        self.assertEqual(json.loads(output.getvalue()),{'created':False,'password':None})
 
     def test_partial_existing_pair_is_retained_and_not_overwritten(self):
         for name in ('tls.key','tls.crt'):

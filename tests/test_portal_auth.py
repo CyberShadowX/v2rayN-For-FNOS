@@ -26,6 +26,12 @@ def auth_config(password=OLD, app="v2rayn", revision=""):
             "vnc_password": "fixture8", "password_revision": revision}
 
 
+def open_config(app="v2rayn", revision="open-fixture"):
+    value = auth_config("unused-random-fixture", app, revision)
+    value["open_access"] = True
+    return value
+
+
 def write_config(ui, value):
     path=ui/"portal.json";temporary=ui/"portal.new"
     temporary.write_bytes(json.dumps(value).encode());temporary.chmod(0o600);temporary.replace(path)
@@ -42,14 +48,19 @@ class PortalAuthTests(unittest.IsolatedAsyncioTestCase):
         self.origin=str(self.client.make_url("/")).rstrip("/")
         self.calls=[]
         self.portal.supervisor=self.fake_supervisor
+        # Test clients connect from loopback; simulate a direct LAN browser unless a test says otherwise.
+        self.portal.local_scan=(float("inf"),())
 
     async def fake_supervisor(self, action, **arguments):
         self.calls.append((action,arguments))
-        if action=="change_password":
+        if action=="set_access":
             value=C.read_portal_config(self.ui/"portal.json")
             if arguments["expected_revision"] != C.credential_revision(value):raise P.SupervisorError("访问密码已变更，请重新登录")
-            if not C.verify_password(value,arguments["current_password"]):raise P.SupervisorError("当前访问密码不正确")
-            write_config(self.ui,auth_config(arguments["new_password"],revision="rotated-fixture"))
+            if not C.is_open(value) and not C.verify_password(value,arguments["current_password"]):raise P.SupervisorError("当前访问密码不正确")
+            if arguments["new_password"] is None:
+                write_config(self.ui,open_config(revision="opened-fixture"))
+            else:
+                write_config(self.ui,auth_config(arguments["new_password"],revision="rotated-fixture"))
             return {"ok":True,"reauthenticate":True}
         if action=="status":
             return {"network_active":True,"network_phase":"active","network_cleanup_verified":False,
@@ -140,7 +151,7 @@ class PortalAuthTests(unittest.IsolatedAsyncioTestCase):
         socket1=AsyncMock();socket2=AsyncMock()
         self.portal.sessions[token1].sockets.add(socket1);self.portal.sessions[token2].sockets.add(socket2)
         response=await self.client.post("/api/password",json=self.password_body(),headers=first)
-        self.assertEqual(response.status,200);self.assertEqual(await response.json(),{"ok":True,"reauthenticate":True})
+        self.assertEqual(response.status,200);self.assertEqual(await response.json(),{"ok":True,"reauthenticate":True,"open_access":False})
         self.assert_expired_cookie(response)
         self.assertEqual(self.portal.sessions,{})
         socket1.close.assert_awaited_once();socket2.close.assert_awaited_once()
@@ -150,7 +161,7 @@ class PortalAuthTests(unittest.IsolatedAsyncioTestCase):
         current,_,_,_=await self.login(NEW);self.assertEqual(current.status,200)
         restarted=P.Portal(self.ui,"v2rayN",5911)
         self.assertEqual(restarted.password_hash,bytes.fromhex(auth_config(NEW,revision="rotated-fixture")["password_hash"]))
-        self.assertEqual(self.calls[0][0],"change_password")
+        self.assertEqual(self.calls[0][0],"set_access")
 
     async def test_external_admin_reset_reloads_without_portal_restart(self):
         _,_,headers,token=await self.login();socket=AsyncMock();self.portal.sessions[token].sockets.add(socket)
@@ -329,8 +340,108 @@ class PortalAuthTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_generic_action_cannot_bypass_password_endpoint(self):
         _,_,headers,_=await self.login()
-        response=await self.client.post("/api/change_password",json=self.password_body(),headers=headers)
-        self.assertEqual(response.status,404);self.assertEqual(self.calls,[])
+        for path in ("/api/change_password","/api/set_access"):
+            response=await self.client.post(path,json=self.password_body(),headers=headers)
+            self.assertEqual(response.status,404)
+        self.assertEqual(self.calls,[])
+
+    async def open_portal(self):
+        write_config(self.ui,open_config());await self.portal.sync_credentials()
+
+    async def test_open_access_refuses_local_forwarded_and_cross_site_peers(self):
+        await self.open_portal()
+        self.portal.local_scan=None
+        with patch.object(P,"local_networks",return_value=(P.ipaddress.ip_network("127.0.0.0/8"),)):
+            response=await self.client.get("/api/session")
+            self.assertEqual(response.status,403)
+            data=await response.json();self.assertFalse(data["authenticated"]);self.assertTrue(data["open_access"])
+            login=await self.client.post("/api/login",json={},headers={"Origin":self.origin})
+            self.assertEqual(login.status,403)
+        self.portal.local_scan=(float("inf"),())
+        cross=await self.client.get("/api/session",headers={"Sec-Fetch-Site":"cross-site"})
+        self.assertEqual(cross.status,403)
+        self.assertEqual(self.portal.sessions,{})
+        same=await self.client.get("/api/session",headers={"Sec-Fetch-Site":"same-origin"})
+        self.assertEqual(same.status,200)
+
+    def test_local_networks_cover_own_addresses_and_container_bridges_only(self):
+        import json as _json
+        class Result:
+            stdout=_json.dumps([
+                {"ifname":"eth0","addr_info":[{"local":"192.168.1.5","prefixlen":24}]},
+                {"ifname":"docker0","addr_info":[{"local":"172.17.0.1","prefixlen":16}]},
+                {"ifname":"tailscale0","addr_info":[{"local":"100.64.0.10","prefixlen":32}]}])
+        networks=P.local_networks(run=lambda *a,**k:Result())
+        inside=lambda value:any(P.ipaddress.ip_address(value) in n for n in networks if n.version==4)
+        for local in ("127.0.0.1","192.168.1.5","172.17.0.9","100.64.0.10"):self.assertTrue(inside(local),local)
+        for remote in ("192.168.1.9","100.64.0.99","10.0.0.7"):self.assertFalse(inside(remote),remote)
+        failing=P.local_networks(run=lambda *a,**k:(_ for _ in ()).throw(OSError("synthetic")))
+        self.assertTrue(any(P.ipaddress.ip_address("127.0.0.1") in n for n in failing if n.version==4))
+
+    async def test_open_access_issues_a_session_without_password(self):
+        await self.open_portal()
+        response=await self.client.get("/api/session")
+        self.assertEqual(response.status,200);data=await response.json()
+        self.assertTrue(data["authenticated"]);self.assertTrue(data["open_access"]);self.assertEqual(data["vnc_password"],"fixture8")
+        cookie=response.cookies[self.portal.cookie_name]
+        self.assertTrue(cookie["secure"]);self.assertTrue(cookie["httponly"]);self.assertEqual(cookie["samesite"],"Strict")
+        self.assertEqual(cookie["max-age"],str(P.SESSION_SECONDS))
+        headers={"Cookie":self.portal.cookie_name+"="+cookie.value,"X-CSRF-Token":data["csrf"],"Origin":self.origin}
+        status=await self.client.get("/api/status",headers=headers);self.assertEqual(status.status,200)
+        restart=await self.client.post("/api/restart",headers=headers);self.assertEqual(restart.status,200)
+        again=await self.client.get("/api/session",headers=headers)
+        self.assertEqual((await again.json())["csrf"],data["csrf"])
+        login=await self.client.post("/api/login",json={},headers={"Origin":self.origin})
+        self.assertEqual(login.status,200);self.assertTrue((await login.json())["open_access"])
+
+    async def test_open_access_keeps_csrf_origin_and_network_limits(self):
+        await self.open_portal()
+        response=await self.client.get("/api/session");data=await response.json()
+        cookie="="+response.cookies[self.portal.cookie_name].value
+        no_csrf=await self.client.post("/api/restart",headers={"Cookie":self.portal.cookie_name+cookie,"Origin":self.origin})
+        self.assertEqual(no_csrf.status,403)
+        foreign=await self.client.post("/api/restart",headers={"Cookie":self.portal.cookie_name+cookie,"X-CSRF-Token":data["csrf"],
+                                                               "Origin":"https://attacker.invalid"})
+        self.assertEqual(foreign.status,403)
+        no_cookie=await self.client.get("/api/status");self.assertEqual(no_cookie.status,401)
+        with patch.object(P.Portal,"allowed_peer",return_value=False):
+            public=await self.client.get("/api/session");self.assertEqual(public.status,403)
+        self.assertEqual([call[0] for call in self.calls],[])
+
+    async def test_switching_to_open_access_needs_current_password_then_reissues_sessions(self):
+        _,_,headers,_=await self.login()
+        wrong=await self.client.post("/api/password",json={"mode":"open","current_password":"wrong"},headers=headers)
+        self.assertEqual(wrong.status,409);self.assertFalse(self.portal.open_access)
+        missing=await self.client.post("/api/password",json={"mode":"open"},headers=headers)
+        self.assertEqual(missing.status,400)
+        response=await self.client.post("/api/password",json={"mode":"open","current_password":OLD},headers=headers)
+        self.assertEqual(response.status,200);self.assertTrue((await response.json())["open_access"])
+        self.assertTrue(self.portal.open_access);self.assertEqual(self.calls[-1][1]["new_password"],None)
+        old=await self.client.get("/api/status",headers=headers);self.assertEqual(old.status,401)
+        fresh=await self.client.get("/api/session");self.assertEqual(fresh.status,200)
+
+    async def test_open_access_sets_a_password_without_old_one_and_then_requires_login(self):
+        await self.open_portal()
+        response=await self.client.get("/api/session");data=await response.json()
+        headers={"Cookie":self.portal.cookie_name+"="+response.cookies[self.portal.cookie_name].value,
+                 "X-CSRF-Token":data["csrf"],"Origin":self.origin}
+        short=await self.client.post("/api/password",json={"mode":"password","new_password":"abc","confirm_password":"abc"},headers=headers)
+        self.assertEqual(short.status,400)
+        result=await self.client.post("/api/password",json={"mode":"password","new_password":"1234","confirm_password":"1234"},headers=headers)
+        self.assertEqual(result.status,200);self.assertFalse(self.portal.open_access)
+        self.assertIsNone(self.calls[-1][1]["current_password"])
+        anonymous=await self.client.get("/api/session");self.assertEqual(anonymous.status,401)
+        self.assertFalse((await anonymous.json())["open_access"])
+        login,_,_,_=await self.login("1234");self.assertEqual(login.status,200)
+
+    async def test_session_limit_retires_the_oldest_instead_of_locking_out(self):
+        await self.open_portal()
+        first=await self.client.get("/api/session");first_cookie=first.cookies[self.portal.cookie_name].value
+        for _ in range(P.MAX_SESSIONS):
+            response=await self.client.get("/api/session");self.assertEqual(response.status,200)
+        self.assertEqual(len(self.portal.sessions),P.MAX_SESSIONS)
+        stale=await self.client.get("/api/status",headers={"Cookie":self.portal.cookie_name+"="+first_cookie})
+        self.assertEqual(stale.status,401)
 
     async def test_v2rayn_import_accepts_generic_and_legacy_share_name_only(self):
         _,_,headers,_=await self.login()

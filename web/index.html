@@ -22,6 +22,7 @@
       <button id="login-submit" class="button primary" type="submit">登录</button>
       <p id="login-notice" class="login-notice" role="status"></p>
       <p id="login-error" class="form-error" role="alert"></p>
+      <p class="small-note">忘记密码：在飞牛「应用中心 → 本应用 → 应用设置」中重设，或留空改为免密码。</p>
       <a class="help-link" href="/help" target="_blank" rel="noopener">使用说明与密码帮助</a>
     </form>
   </section>
@@ -75,17 +76,20 @@
         <details id="access-settings" class="management-card">
           <summary><h2>访问与安全</h2><span class="fold-mark" aria-hidden="true">＋</span></summary>
           <form id="password-form" class="details-body">
-            <p class="muted">这里修改本应用的网页登录密码，与 NAS 账号密码不同；两个应用各自独立。</p>
-            <label for="current-password">当前访问密码</label>
-            <input id="current-password" type="password" autocomplete="current-password" required maxlength="2048">
+            <p id="access-note" class="muted">正在读取访问方式…</p>
+            <div id="current-password-field">
+              <label for="current-password">当前访问密码</label>
+              <input id="current-password" type="password" autocomplete="current-password" maxlength="2048">
+            </div>
             <label for="new-password">新访问密码</label>
-            <input id="new-password" type="password" autocomplete="new-password" required maxlength="512" aria-describedby="password-rules">
+            <input id="new-password" type="password" autocomplete="new-password" maxlength="512" aria-describedby="password-rules">
             <label for="confirm-password">确认新密码</label>
-            <input id="confirm-password" type="password" autocomplete="new-password" required maxlength="512">
-            <p id="password-rules" class="small-note">12–128 个字符，最多 512 UTF-8 字节；支持中文与空格。请保存到自己的密码管理器。修改后本应用需重新登录。</p>
+            <input id="confirm-password" type="password" autocomplete="new-password" maxlength="512">
+            <p id="password-rules" class="small-note">4–128 个字符，支持中文与空格。两个应用的密码各自独立，与 NAS 账号无关。登录一次可保持 30 天。</p>
             <p id="password-error" class="form-error" role="alert"></p>
             <button id="password-submit" class="button primary full" data-mutation type="submit">修改访问密码</button>
-            <p class="small-note">忘记密码时请由 NAS 管理员处理，<a href="/help#access" target="_blank" rel="noopener">查看密码读取与重置说明</a>。</p>
+            <button id="open-access" class="button full" data-mutation type="button">改为免密码</button>
+            <p class="small-note">也可以在飞牛「应用中心 → 本应用 → 应用设置」中修改或清空密码，不需要旧密码。<a href="/help#access" target="_blank" rel="noopener">访问说明</a></p>
           </form>
         </details>
 

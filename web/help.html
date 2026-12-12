@@ -24,9 +24,9 @@
 </head>
 <body>
   <main class="guide">
-    <header class="guide-header"><img class="app-mark" src="/assets/icon-256.png" width="48" height="48" alt=""><div><h1>使用说明</h1><p class="hint">飞牛封装 1.0.6 · 本页随安装包提供，可离线阅读</p></div></header>
+    <header class="guide-header"><img class="app-mark" src="/assets/icon-256.png" width="48" height="48" alt=""><div><h1>使用说明</h1><p class="hint">飞牛封装 1.0.7 · 本页随安装包提供，可离线阅读</p></div></header>
     <p><a href="/">返回应用</a></p>
-    <nav class="guide-nav" aria-label="说明目录"><a href="#modes">日常设置</a><a href="#network">网络开关与切换</a><a href="#import">导入配置</a><a href="#updates">更新与回滚</a><a href="#access">访问密码</a><a href="#recovery">恢复与反馈</a></nav>
+    <nav class="guide-nav" aria-label="说明目录"><a href="#modes">日常设置</a><a href="#network">网络开关与切换</a><a href="#import">导入配置</a><a href="#updates">更新与回滚</a><a href="#access">访问方式</a><a href="#recovery">恢复与反馈</a></nav>
 
     <section id="modes" class="guide-card">
       <h2>日常设置：由右侧 NAS 网络统一接管</h2>
@@ -76,17 +76,21 @@
     </section>
 
     <section id="access" class="guide-card">
-      <h2>访问密码：读取、保存、修改和重置</h2>
-      <p>两个应用各自使用独立的网页登录密码，它与 NAS 管理账号、SSH、节点和订阅密码不同。首次安装在本设备生成随机密码及自签名证书；核对自己的 NAS 地址后再处理浏览器证书提示。</p>
-      <p>初始访问资料在本应用 <code>var/private/access.txt</code>，由 NAS 管理员读取。请确认本应用的数据目录，再在 NAS 终端中执行：</p>
-      <pre><code>sudo cat '&lt;应用数据目录&gt;/private/access.txt'</code></pre>
-      <p>该文件包含访问口令，权限为 root 专用 <code>0600</code>，私有目录为 <code>0700</code>。请将两个应用分别保存到自己的密码管理器；浏览器也可以保存密码。修改后同步更新保存记录，不上传访问文件、私钥或完整运行配置。</p>
-      <ol><li>登录对应应用，打开“访问与安全”。</li><li>填入当前密码、新密码和确认新密码，点击“修改访问密码”。</li><li>成功后，本应用的旧网页登录与远程桌面会话失效，使用新密码登录；另一个应用不受影响。</li></ol>
-      <p>新密码为 <strong>12–128 个字符，最多 512 UTF-8 字节</strong>，支持中文和空格，不接受控制字符或与旧密码相同的新密码。密码中的空格会保留。升级保留已有密码，包括原先较短的密码。</p>
-      <p>忘记密码时，先由管理员读取本应用的访问记录。若需要重置，确认应用安装目录、数据目录和应用类型，使用随包工具：</p>
+      <h2>访问方式：免密码或自己设置的密码</h2>
+      <p>两个应用的网页访问各自独立，与 NAS 账号、SSH、节点和订阅密码无关。无论哪种方式，只有局域网和 Tailscale 内的设备能打开，公网地址始终被拒绝。免密码时还会拒绝 NAS 本机、容器以及反向代理或隧道转发来的访问（这类请求可能来自公网），需要这些方式访问时请先设置访问密码。证书为 NAS 自签名，核对是自己的 NAS 地址后再继续浏览器的证书提示。</p>
+      <table class="guide-table"><thead><tr><th>方式</th><th>说明</th></tr></thead><tbody>
+        <tr><td>免密码（安装时留空）</td><td>打开即用，手机、电脑都不需要输入任何密码。</td></tr>
+        <tr><td>自己设置的密码</td><td>4–128 个字符，支持中文与空格。每台设备登录一次可保持 30 天。</td></tr>
+      </tbody></table>
+      <h3>修改、清空或找回</h3>
+      <ol>
+        <li><strong>最简单：</strong>在飞牛「应用中心 → 本应用 → 应用设置」中填写新密码，或留空改为免密码。不需要旧密码，提交后几秒内生效，节点和设置不受影响。</li>
+        <li><strong>在本页面：</strong>打开右侧“访问与安全”。免密码时可直接设置一个密码；有密码时填入当前密码后可修改，或点“改为免密码”。</li>
+      </ol>
+      <p>设置或修改密码后，本应用已登录的网页和远程桌面需重新登录；另一个应用不受影响。升级会保留现有方式，旧版本生成的随机密码也会保留，可按上面的方法改为免密码或自己的密码。</p>
+      <p>NAS 管理员也可以在终端设置，访问记录保存在本应用 <code>var/private/access.txt</code>（root 专用 0600）：</p>
       <pre><code>sudo python3 '&lt;应用安装目录&gt;/tools/reset_portal_password.py' --app v2rayn --var '&lt;应用数据目录&gt;'</code></pre>
-      <p>Clash Verge Rev 使用 <code>--app clash</code>。工具默认交互输入两次新密码，不把密码放进命令行参数。管理员重置只影响本应用的网页登录；节点、订阅、原版客户端配置和 TLS 证书保留，管理员访问记录同时更新。</p>
-      <p>正常升级保留应用数据；重新安装或卸载时，是否保留以飞牛的数据保留选项为准。操作前备份需要保存的配置和访问资料，不通过删除整个数据目录来改密码。</p>
+      <p>Clash Verge Rev 使用 <code>--app clash</code>；直接回车表示免密码，加 <code>--open</code> 也可改为免密码。密码不放进命令行参数。</p>
     </section>
 
     <section id="recovery" class="guide-card">

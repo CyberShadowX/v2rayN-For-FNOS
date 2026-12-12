@@ -27,6 +27,9 @@ _ACCESS_LIMIT = 4096
 _JOURNAL_LIMIT = 128 * 1024
 _JOURNAL = "credentials-transaction.json"
 _APPS = {"v2rayn": ("v2rayN", 18111), "clash": ("Clash Verge Rev", 18112)}
+MIN_PASSWORD = 4
+MAX_PASSWORD = 128
+PASSWORD_RULE = f"{MIN_PASSWORD}–{MAX_PASSWORD} 个字符"
 
 
 class CredentialError(ValueError):
@@ -35,15 +38,20 @@ class CredentialError(ValueError):
 
 def validate_new_password(value: str) -> str:
     if not isinstance(value, str):
-        raise CredentialError("新密码须为 12–128 个字符")
+        raise CredentialError("新密码须为 " + PASSWORD_RULE)
     try:
-        valid = (12 <= len(value) <= 128 and len(value.encode("utf-8")) <= 512
+        valid = (MIN_PASSWORD <= len(value) <= MAX_PASSWORD and len(value.encode("utf-8")) <= 512
                  and bool(value.strip()) and not any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in value))
     except UnicodeError:
         valid = False
     if not valid:
-        raise CredentialError("新密码须为 12–128 个字符，不能包含换行或控制字符")
+        raise CredentialError("新密码须为 " + PASSWORD_RULE + "，不能包含换行或控制字符")
     return value
+
+
+def is_open(config: dict) -> bool:
+    """Open access: the portal needs no password (peers stay limited to LAN/Tailscale)."""
+    return config.get("open_access") is True
 
 
 def validate_current_password(value: str) -> str:
@@ -70,6 +78,8 @@ def validate_config(config: dict, app: str | None = None) -> dict:
         revision = config.get("password_revision", "")
         if not isinstance(revision, str) or len(revision) > 128:
             raise ValueError()
+        if not isinstance(config.get("open_access", False), bool):
+            raise ValueError()
     except (ValueError, TypeError, KeyError, UnicodeError):
         raise CredentialError("访问凭据无效，请由 NAS 管理员检查本应用的凭据文件") from None
     return config
@@ -78,7 +88,8 @@ def validate_config(config: dict, app: str | None = None) -> dict:
 def credential_revision(config: dict) -> str:
     validate_config(config)
     data = bytes.fromhex(config["password_salt"]) + bytes.fromhex(config["password_hash"])
-    return hashlib.sha256(data + config.get("password_revision", "").encode("utf-8")).hexdigest()
+    mode = b"open" if is_open(config) else b"password"
+    return hashlib.sha256(data + config.get("password_revision", "").encode("utf-8") + mode).hexdigest()
 
 
 def verify_password(config: dict, password: str) -> bool:
@@ -277,33 +288,56 @@ def recover_pending(var: Path, app: str) -> bool:
         return _recover_locked(*state, app)
 
 
+def access_record(app: str, password: str | None) -> bytes:
+    """Administrator record in private/access.txt (root 0600)."""
+    title, port = _APPS[app]
+    mode = ("Access: open (no password, LAN/Tailscale only)\n访问方式：免密码（仅局域网与 Tailscale）\n"
+            if password is None else "Password: " + password + "\n")
+    return (title + "\nHTTPS port: " + str(port) + "\n" + mode).encode("utf-8")
+
+
+def new_credentials(config: dict, password: str | None) -> dict:
+    """Return config with a fresh hash; None means open access with an unguessable unused hash."""
+    updated = dict(config)
+    secret = password if password is not None else secrets.token_urlsafe(32)
+    salt = secrets.token_bytes(16)
+    updated.update(password_salt=salt.hex(), password_revision=secrets.token_hex(16), open_access=password is None,
+                   password_hash=hashlib.scrypt(secret.encode("utf-8"), salt=salt, n=16384, r=8, p=1, dklen=32).hex())
+    return updated
+
+
 def _rotate(var, app, new_password, *, current_password=None, expected_revision=None, administrator=False):
+    """Set a new password, or open access when new_password is None."""
     if app not in _APPS:
         raise CredentialError("未知应用")
-    validate_new_password(new_password)
+    if new_password is not None:
+        validate_new_password(new_password)
     with _locked_state(var) as state:
         private, ui, uid, gid = state
         _recover_locked(*state, app)
         old_data = _read_at(ui, "portal.json", uid, _CONFIG_LIMIT)
         config = _decode_config(old_data, app)
+        currently_open = is_open(config)
         if not administrator:
             if not isinstance(expected_revision, str) or not hmac.compare_digest(credential_revision(config), expected_revision):
-                raise CredentialError("访问密码已变更，请重新登录后重试")
-            if not verify_password(config, current_password):
+                raise CredentialError("访问设置已变更，请刷新页面后重试")
+            # Open access has no secret to prove; peers are already LAN/Tailscale only.
+            if not currently_open and not verify_password(config, current_password):
                 raise CredentialError("当前访问密码不正确")
-        if verify_password(config, new_password):
+        if new_password is None:
+            if currently_open:
+                return {"ok": True, "reauthenticate": False, "open_access": True}
+        elif not administrator and not currently_open and verify_password(config, new_password):
             raise CredentialError("新密码不能与当前密码相同")
         access = _read_at(private, "access.txt", _ROOT_UID, _ACCESS_LIMIT, optional=True)
-        new_config = dict(config)
-        salt = secrets.token_bytes(16)
-        new_config.update(password_salt=salt.hex(), password_hash=hashlib.scrypt(new_password.encode("utf-8"), salt=salt, n=16384, r=8, p=1, dklen=32).hex(), password_revision=secrets.token_hex(16))
-        title, port = _APPS[app]
+        new_config = new_credentials(config, new_password)
         new_data = (json.dumps(new_config, ensure_ascii=False) + "\n").encode("utf-8")
-        new_access = (title + "\nHTTPS port: " + str(port) + "\nPassword: " + new_password + "\n").encode("utf-8")
+        new_access = access_record(app, new_password)
         journal = {"schema": 1, "app": app, **{key: base64.b64encode(value).decode("ascii") if value is not None else None for key, value in {
             "old_config": old_data, "new_config": new_data, "old_access": access, "new_access": new_access}.items()}}
         _write_at(private, _JOURNAL, json.dumps(journal).encode("ascii"), _ROOT_UID, _ROOT_UID)
         committed = False
+        result = {"ok": True, "reauthenticate": True, "open_access": new_password is None}
         try:
             _restore_access(private, new_access)
             _write_at(ui, "portal.json", new_data, uid, gid)
@@ -314,7 +348,7 @@ def _rotate(var, app, new_password, *, current_password=None, expected_revision=
             if committed:
                 # Both durable files contain the new credential. A retained
                 # journal is completed on the next startup/credential operation.
-                return {"ok": True, "reauthenticate": True}
+                return result
             if not committed:
                 # The public password is the commit point. On ordinary write
                 # failures restore the exact old access file; retain a journal
@@ -327,7 +361,7 @@ def _rotate(var, app, new_password, *, current_password=None, expected_revision=
                 except BaseException:
                     pass
             raise CredentialError("访问密码更新未完成，请由 NAS 管理员检查后重试") from None
-    return {"ok": True, "reauthenticate": True}
+    return result
 
 
 def change_password(var: Path, app: str, current_password: str, new_password: str, *, expected_revision: str | None = None) -> dict:
@@ -335,6 +369,18 @@ def change_password(var: Path, app: str, current_password: str, new_password: st
     return _rotate(var, app, new_password, current_password=current_password, expected_revision=expected_revision)
 
 
-def reset_password(var: Path, app: str, new_password: str) -> dict:
-    """Root administrator recovery; no node, TLS or profile paths are touched."""
+def set_access(var: Path, app: str, current_password: str | None, new_password: str | None, *,
+               expected_revision: str | None = None) -> dict:
+    """Web request: set/replace a password, or switch to open access (new_password None)."""
+    if current_password not in (None, ""):
+        validate_current_password(current_password)
+    return _rotate(var, app, new_password, current_password=current_password or None,
+                   expected_revision=expected_revision)
+
+
+def reset_password(var: Path, app: str, new_password: str | None) -> dict:
+    """Root administrator recovery or fnOS settings; None selects open access.
+
+    No node, TLS or profile paths are touched.
+    """
     return _rotate(var, app, new_password, administrator=True)
