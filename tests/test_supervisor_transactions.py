@@ -68,7 +68,7 @@ class TransactionTests(unittest.TestCase):
             self.s.update_job()
         self.assertEqual(self.s.last_update['result'],'current')
         self.assertTrue(self.s.last_update['success'])
-        self.assertEqual(json.loads((self.s.private/'last-update.json').read_text()),self.s.last_update)
+        self.assertEqual(json.loads((self.s.private/'last-update.json').read_text(encoding='utf-8')),self.s.last_update)
         self.s.network_off.assert_not_called();self.s.stop_process.assert_not_called()
 
     def test_failure_is_sanitized_keeps_stage_and_records_unchanged_version(self):
