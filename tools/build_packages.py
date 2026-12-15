@@ -22,7 +22,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 FNOS_ROOT = ROOT.parent
-WRAPPER_VERSION = '1.0.7'
+WRAPPER_VERSION = '1.0.8'
 FNPACK_SHA256 = 'd7af4bd716b009c58f5bcd931615f39db121e7d4b75dc759e575c4fb2879b6ee'
 PUBLIC_REPOSITORIES = {'v2rayn': 'v2rayN-For-FNOS', 'clash': 'Clash-Verge-For-FNOS'}
 APPS = {
@@ -547,7 +547,7 @@ def validate_fpk(path: Path, app: str) -> dict:
         inner_names = {m.name.removeprefix('./'): m for m in inner.getmembers()}
         prefix = '' if 'package.json' in inner_names else 'app/'
         required_inner = ('package.json', 'runtime/supervisor.py', 'runtime/portal.py', 'runtime/network.py',
-                          'runtime/init_state.py', 'runtime/updater.py', 'runtime/desktop.py',
+                          'runtime/init_state.py', 'runtime/updater.py', 'runtime/geofiles.py', 'runtime/desktop.py',
                           'support/lifecycle_guard.py', 'web/index.html', 'web/app.js', 'ui/config',
                           'adapters/v2rayn.py', 'adapters/clash.py', 'adapters/mihomo.py',
                           'network-core/mihomo','network-core/source.json','network-core/LICENSE',

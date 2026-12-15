@@ -310,6 +310,39 @@ class CleanupTests(unittest.TestCase):
 
 
 class HealthTests(unittest.TestCase):
+    def test_desktop_reload_keeps_lease_but_never_masks_management_or_core_failure(self):
+        spec = dict(app="v2rayn", socks_port=10808, parent_pid=1234, parent_start="5")
+        core = Mock()
+        core.poll.return_value = None
+        with patch.object(network, "_pid_matches", return_value=True) as parent, \
+             patch.object(network, "_management_routes_ok", return_value=True) as routes, \
+             patch.object(network, "socks_ready", return_value=False) as socks, \
+             patch.object(network.time, "monotonic", return_value=50.0) as clock:
+            lost = network._check_forwarding(spec, core, None)
+            self.assertEqual(lost, 50)
+            clock.return_value = 56
+            self.assertEqual(network._check_forwarding(spec, core, lost), lost)
+            socks.return_value = True
+            self.assertIsNone(network._check_forwarding(spec, core, lost))
+            socks.return_value = False
+            routes.return_value = False
+            with self.assertRaisesRegex(network.NetworkError, "management route"):
+                network._check_forwarding(spec, core, lost)
+            routes.return_value = True
+            parent.return_value = False
+            with self.assertRaisesRegex(network.NetworkError, "supervisor"):
+                network._check_forwarding(spec, core, lost)
+            parent.return_value = True
+            core.poll.return_value = 1
+            with self.assertRaisesRegex(network.NetworkError, "core exited"):
+                network._check_forwarding(spec, core, lost)
+            core.poll.return_value = None
+            clock.return_value = 62
+            with self.assertRaisesRegex(network.NetworkError, "SOCKS service disconnected"):
+                network._check_forwarding(spec, core, lost)
+            with self.assertRaisesRegex(network.NetworkError, "SOCKS service disconnected"):
+                network._check_forwarding(dict(spec, app="clash"), core, None)
+
     def test_firewall_waits_for_redirect_chains_after_address_sets(self):
         marker = "fnproxy_owner_" + "a" * 24
         def content(names):

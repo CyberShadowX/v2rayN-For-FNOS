@@ -2,7 +2,7 @@
 
 [返回首页](../README.md) · [模式与日常使用](USER_GUIDE.md)
 
-本指南适用于封装 **1.0.7**。v2rayN 与 Clash Verge Rev 的网页访问各自独立，与 NAS 管理账号、SSH、节点和订阅密码无关。
+v2rayN 飞牛封装 **1.0.8** 沿用 1.0.7 的访问方式。v2rayN 与 Clash Verge Rev 的网页访问各自独立，与 NAS 管理账号、SSH、节点和订阅密码无关。
 
 ## 两种方式
 

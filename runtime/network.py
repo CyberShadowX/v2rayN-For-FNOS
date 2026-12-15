@@ -37,6 +37,8 @@ INPUT_MARK = 0x2099
 OUTPUT_MARK = 0x209A
 DNS_PORT = 15353
 DNS_TABLE = "fnproxy_dns"
+SOCKS_RELOAD_GRACE = 12.0
+SOCKS_DISCONNECTED = "Desktop SOCKS service disconnected; restoring direct networking"
 _APPS = {"v2rayn", "clash"}
 _BYPASS4 = ("0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
             "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/4", "240.0.0.0/4")
@@ -1063,6 +1065,25 @@ def _pdeathsig() -> None:
         os._exit(126)
 
 
+def _check_forwarding(spec: dict[str, Any], core: subprocess.Popen[Any],
+                      missing_since: float | None) -> float | None:
+    """Allow a v2rayN core reload without relaxing any other guardian check."""
+    if core.poll() is not None:
+        raise NetworkError("Forwarding core exited; restoring direct networking")
+    if not _pid_matches(spec["parent_pid"], spec["parent_start"]):
+        raise NetworkError("Application supervisor exited; restoring direct networking")
+    if not _management_routes_ok(spec):
+        raise NetworkError("A protected management route changed; restoring direct networking")
+    if socks_ready(spec["socks_port"]):
+        return None
+    now = time.monotonic()
+    if missing_since is None:
+        missing_since = now
+    if spec["app"] != "v2rayn" or now - missing_since >= SOCKS_RELOAD_GRACE:
+        raise NetworkError(SOCKS_DISCONNECTED)
+    return missing_since
+
+
 def _guard(spec_path: str, lock_fd: int) -> int:
     _root_platform()
     spec_file = _trusted_file(Path(spec_path))
@@ -1162,15 +1183,13 @@ def _guard(spec_path: str, lock_fd: int) -> int:
             raise NetworkError("Management or desktop SOCKS health check failed after activation")
         state["phase"] = "active"
         _write_json(state_path, state)
+        missing_since = None
         while not stop_requested:
-            if core.poll() is not None:
-                raise NetworkError("Forwarding core exited; restoring direct networking")
-            if not _pid_matches(spec["parent_pid"], spec["parent_start"]):
-                raise NetworkError("Application supervisor exited; restoring direct networking")
-            if not socks_ready(spec["socks_port"]):
-                raise NetworkError("Desktop SOCKS service disconnected; restoring direct networking")
-            if not _management_routes_ok(spec):
-                raise NetworkError("A protected management route changed; restoring direct networking")
+            missing_since = _check_forwarding(spec, core, missing_since)
+            phase = "reconnecting" if missing_since is not None else "active"
+            if phase != state["phase"]:
+                state["phase"] = phase
+                _write_json(state_path, state)
             current_bridges = _bridges()
             if current_bridges != bridges:
                 if not _table_owned(DNS_TABLE, state["marker"]):
@@ -1182,7 +1201,7 @@ def _guard(spec_path: str, lock_fd: int) -> int:
             if log_path.stat().st_size > 16 * 1024 * 1024:
                 with log_path.open("wb"):
                     pass
-            for _ in range(10):
+            for _ in range(3 if missing_since is not None else 10):
                 if stop_requested:
                     break
                 time.sleep(.2)
@@ -1232,7 +1251,8 @@ class NetworkController:
         return {"active": bool(live and state.get("phase") == "active"),
                 "owner": state.get("app"), "owned": state.get("app") == self.app,
                 "phase": state.get("phase", "stopped"), "socks_port": state.get("socks_port"),
-                "started_at": state.get("started_at"), "last_error": state.get("last_error"),
+                "started_at": state.get("started_at"), "stopped_at": state.get("stopped_at"),
+                "last_error": state.get("last_error"),
                 "cleanup_verified": cleanup_verified,
                 "needs_recovery": bool(state and not live and not cleanup_verified),
                 "core_pid": state.get("core_pid") if live else None,
@@ -1307,7 +1327,8 @@ class NetworkController:
         binary = _trusted_file(self.binary)
         _trusted_file(Path(__file__))
         prior = _read_json(directory / "owner.json")
-        if prior.get("app") == self.app and self.status()["active"]:
+        if (prior.get("app") == self.app and prior.get("phase") in ("active", "reconnecting")
+                and _pid_matches(prior.get("guard_pid"), prior.get("guard_start"))):
             return self.status()
         descriptor = _take_lock(directory)
         guardian_log = None
@@ -1340,7 +1361,10 @@ class NetworkController:
             state = _read_json(directory / "owner.json")
             if state.get("token") == token:
                 if state.get("phase") == "active":
-                    return self.status()
+                    current = self.status()
+                    if current["active"] and current["owned"]:
+                        return current
+                    raise NetworkError("Forwarding ownership was lost during activation")
                 if state.get("phase") == "error":
                     raise NetworkError(state.get("last_error") or "Forwarding activation failed")
             if self._child.poll() is not None:

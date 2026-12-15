@@ -22,8 +22,17 @@ import time
 from datetime import datetime,timezone
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from runtime import updater
+from runtime import geofiles, updater
 from runtime.init_state import initialize
+from runtime.network import SOCKS_DISCONNECTED, socks_ready
+
+
+class RolledBack(RuntimeError):
+    """The previous release has been restored and checked."""
+
+
+class RecoveryFailed(RuntimeError):
+    """Operator intervention may be needed before serving traffic."""
 
 
 def atom_json(path, value):
@@ -55,6 +64,8 @@ class Supervisor:
         self.ui=self.var/'ui';self.profile=self.var/'p';self.private=self.var/'private'
         self.lock=threading.RLock();self.processes={};self.network=None;self.updating=False;self.closing=threading.Event();self.message='原生应用已启动';self.last_update=None;self.network_operation=None
         self.current_file=self.private/'current.json'
+        self.update_stage = ''
+        self.last_update = self.read_update_result()
         transaction=self.private/'transaction.json'
         if transaction.exists():
             recovery=json.loads(transaction.read_text())
@@ -133,18 +144,56 @@ class Supervisor:
         self.start_desktop()
         self.spawn('portal',['python3',self.base/'runtime/portal.py','--state',self.ui,'--port',str(self.meta['port']),'--title',self.meta['title'],'--vnc-port',str(self.meta['vnc_port'])])
 
+    def network_enabled(self):
+        try:
+            return json.loads((self.private/'network-enabled.json').read_text()).get('enabled') is True
+        except (OSError, ValueError, AttributeError):
+            return False
+
     def resume_network(self):
-        try:enabled=json.loads((self.private/'network-enabled.json').read_text()).get('enabled')
-        except (OSError,ValueError):enabled=False
-        if not enabled:return
+        if not self.network_enabled():return
         for _ in range(60):
             if self.closing.wait(1):return
             if self.proxy_ready():
                 with self.lock:
-                    if self.closing.is_set():return
+                    if self.closing.is_set() or not self.network_enabled():return
+                    state = self.network_controller().status()
+                    if (state.get('phase') not in ('idle','stopped') or not state.get('cleanup_verified')
+                            or state.get('active') or state.get('needs_recovery') or state.get('last_error')):
+                        return
                     try:self.network_on()
                     except Exception:self.message='已启动客户端；网络接管未恢复，请检查节点后重新开启'
                 return
+
+    def retryable_socks_loss(self, state):
+        stopped = state.get('stopped_at')
+        return (getattr(self,'app',None) == 'v2rayn' and state.get('owned')
+                and state.get('owner') == self.app and not state.get('active')
+                and state.get('phase') == 'error' and state.get('cleanup_verified')
+                and not state.get('needs_recovery') and state.get('last_error') == SOCKS_DISCONNECTED
+                and isinstance(stopped,(float,int)) and 0 <= time.time() - stopped < 90
+                and stopped != getattr(self,'retried_loss',None)
+                and not self.closing.is_set() and self.network_enabled())
+
+    def restore_after_socks_loss(self, state):
+        # Only the exact clean SOCKS-loss journal is eligible. Two consecutive
+        # healthy ticks avoid reacquiring during a flapping desktop restart.
+        if not self.retryable_socks_loss(state) or not self.proxy_ready():
+            self.ready_loss = None
+            return
+        stopped = state['stopped_at']
+        if getattr(self,'ready_loss',None) != stopped:
+            self.ready_loss = stopped
+            return
+        fresh = self.network_controller().status()
+        if fresh.get('stopped_at') != stopped or not self.retryable_socks_loss(fresh):
+            return
+        self.retried_loss = stopped
+        self.ready_loss = None
+        try:
+            self.network_on()
+        except Exception:
+            self.message = '自动恢复接管失败，请确认节点和网络状态后手动开启'
 
     def status(self):
         gui=False
@@ -155,15 +204,22 @@ class Supervisor:
         except (OSError,ValueError):pass
         ns=self.network_controller().status()
         phase=getattr(self,'network_operation',None) or ns.get('phase','unknown')
-        owner=ns.get('owner',ns.get('network_owner')) if (ns.get('active') or ns.get('needs_recovery') or ns.get('phase')=='starting') else None
+        owner=ns.get('owner',ns.get('network_owner')) if (ns.get('active') or ns.get('needs_recovery') or ns.get('phase') in ('starting','reconnecting')) else None
         message=self.message
+        if phase=='reconnecting' and ns.get('owned'):
+            message='代理内核正在重连，暂时保留接管规则'
+        elif phase=='error' and self.retryable_socks_loss(ns):
+            phase='retrying'
+            message='代理内核暂时不可用，当前直连，正在等待恢复接管'
         if owner and owner!=self.app and ('直连已恢复' in message or message=='本机与 Docker 网络接管已启动'):
             message='当前由 '+('v2rayN' if owner=='v2rayn' else 'Clash Verge Rev')+' 接管网络，本应用保持待命'
         return {'app':self.app,'title':self.meta['title'],'version':self.current['version'],'gui_running':gui,
                 'network_active':bool(ns.get('running',ns.get('active',False)) and ns.get('owned',owner==self.app)),'network_owner':owner,
                 'network_phase':phase,'network_cleanup_verified':bool(ns.get('cleanup_verified',False)),
                 'network_needs_recovery':bool(ns.get('needs_recovery',False)),'network_error':ns.get('last_error'),
-                'updating':self.updating,'message':message,'last_update':self.last_update}
+                'updating':self.updating,'message':message,'last_update':self.last_update,
+                'update_stage':getattr(self,'update_stage','') if self.updating else '',
+                'network_version':self.network_release()['version']}
 
     def network_controller(self):
         from runtime.network import NetworkController
@@ -187,13 +243,17 @@ class Supervisor:
     def network_on(self):
         controller=self.network_controller()
         state=controller.status()
-        if state.get('active') and state.get('owned'):return self.status()
+        if state.get('owned') and (state.get('active') or state.get('phase')=='reconnecting'):return self.status()
         # A second client may have been installed since this process started.
         # Rebuild an inactive controller so both current GUI UIDs are excluded.
         self.network_operation='starting'
         try:
             self.network=None
-            self.network_controller().start()
+            controller=self.network_controller()
+            controller.start()
+            state=controller.status()
+            if not (state.get('active') and state.get('owned') and state.get('phase')=='active'):
+                raise RuntimeError('未能确认本应用已接管网络')
             atom_json(self.private/'network-enabled.json',{'enabled':True})
             self.message='本机与 Docker 网络接管已启动'
         finally:self.network_operation=None
@@ -202,17 +262,21 @@ class Supervisor:
     def network_off(self,preserve=False):
         self.network_operation='stopping'
         try:
+            self.ready_loss = None
+            if not preserve:atom_json(self.private/'network-enabled.json',{'enabled':False})
             controller=self.network_controller()
             if controller.status().get('owned'):controller.stop()
-            if not preserve:atom_json(self.private/'network-enabled.json',{'enabled':False})
             self.message='本应用的网络接管已关闭'
         finally:self.network_operation=None
         return self.status()
 
     def check_update(self):
         from adapters import mihomo
-        asset=updater.latest(self.adapter,self.meta['socks_port'])
-        helper=updater.latest(mihomo,self.meta['socks_port'])
+        try:
+            asset=updater.latest(self.adapter,self.meta['socks_port'],cancel=self.closing)
+            helper=updater.latest(mihomo,self.meta['socks_port'],cancel=self.closing)
+        except Exception as error:
+            raise RuntimeError('检查更新失败，'+updater.error_text(error)) from error
         core_version=self.network_release()['version']
         core_available=helper['version']!=core_version
         return {'current':self.current['version'],'latest':asset['version'],
@@ -247,14 +311,25 @@ class Supervisor:
         if had_profile:shutil.rmtree(old)
 
     def proxy_ready(self):
-        try:
-            with socket.create_connection(('127.0.0.1',self.meta['socks_port']),timeout=2) as connection:
-                connection.sendall(b'\x05\x01\x00');return connection.recv(2)==b'\x05\x00'
-        except OSError:return False
+        return socks_ready(self.meta['socks_port'],timeout=2)
+
+    def takeover_requested(self):
+        state=self.status()
+        return bool(state['network_active'] or state.get('network_phase')=='retrying'
+                    or (state.get('network_phase')=='reconnecting' and state.get('network_owner')==self.app))
+
+    def reactivate(self):
+        self.network_on()
+        # Verify actual ownership again before committing a candidate. The
+        # guardian may exit between its activation receipt and this check.
+        state = self.status()
+        if (not state.get('network_active') or state.get('network_owner') != self.app
+                or state.get('network_phase') != 'active' or state.get('network_needs_recovery')):
+            raise RuntimeError('网络接管未恢复')
 
     def transaction(self,target,apply_changes):
         """Quiesce, snapshot, journal, apply, verify; every failure recovers or reports recovery failure."""
-        old=self.current.copy();was_active=self.status()['network_active'];require_proxy=self.proxy_ready()
+        old=self.current.copy();was_active=self.takeover_requested();require_proxy=was_active or self.proxy_ready()
         backup=None;changed=False
         try:
             self.network_off(preserve=True);self.stop_process('desktop')
@@ -268,7 +343,7 @@ class Supervisor:
             self.current=dict(target);self.network=None;changed=True;apply_changes()
             self.start_desktop();self.verify_desktop(require_proxy=require_proxy)
             if self.closing.is_set():raise RuntimeError('Application is stopping')
-            if was_active:self.network_on()
+            if was_active:self.reactivate()
             self.current['previous']={'release':old,'profile':str(backup)}
             atom_json(self.current_file,self.current)
             (self.private/'transaction.json').unlink()
@@ -278,48 +353,152 @@ class Supervisor:
                 if changed and backup:self.restore_profile(backup)
                 self.current=old;self.network=None;atom_json(self.current_file,old)
                 self.start_desktop();self.verify_desktop(require_proxy=require_proxy)
-                if was_active and not self.closing.is_set():self.network_on()
+                if was_active and not self.closing.is_set():self.reactivate()
                 (self.private/'transaction.json').unlink(missing_ok=True)
             except Exception as recovery:
                 self.message='操作失败，自动恢复未完成；保留恢复快照，网络接管保持关闭'
-                raise RuntimeError('Operation failed and recovery failed: '+str(recovery)[:180]) from failure
-            raise RuntimeError('操作失败，旧程序及配置已恢复：'+str(failure)[:180]) from failure
+                raise RecoveryFailed('Operation failed and recovery failed: '+str(recovery)[:180]) from failure
+            raise RolledBack('操作失败，旧程序及配置已恢复：'+str(failure)[:180]) from failure
 
-    def update_job(self,force=False):
+    def switch_network_core(self, target):
+        """Only the helper changes. Keep the live GUI, profile and native cores intact."""
+        old = self.current
+        was_active = self.takeover_requested()
+        if was_active and not self.proxy_ready():
+            raise RuntimeError('Desktop proxy not ready')
+        if was_active:
+            self.network_off(preserve=True)
         try:
-            self.message='正在下载并校验官方上游发行包'
-            # Long downloads never hold the mutation lock: the independent
-            # two-second network recovery monitor must remain able to run.
-            staged=updater.stage(self.adapter,self.var/'releases',self.meta['socks_port'],cancel=self.closing,compatibility_dir=self.base/'compat')
-            with self.lock:
-                if (staged['version']==self.current['version']
-                        and staged['network_core']['version']==self.network_release()['version'] and not force):
-                    shutil.rmtree(Path(staged['path']).parent);self.message='当前已是上游最新稳定版';return
-                if self.closing.is_set():raise RuntimeError('Application is stopping')
-                self.transaction(staged,self.sync_v2rayn_bin)
-                self.message='上游程序、内核和资源更新完成，用户配置已保留';self.last_update={'success':True,'version':self.current['version'],'network_version':self.network_release()['version'],'finished_at':datetime.now(timezone.utc).isoformat()}
+            self.current = {**target, 'previous': {'release':old, 'network_only':True}}
+            self.network = None
+            if self.closing.is_set():
+                raise RuntimeError('Application is stopping')
+            if was_active:
+                self.reactivate()
+            atom_json(self.current_file,self.current)
         except Exception as error:
-            # Download failures have made no changes and do not stop a healthy desktop.
-            self.message=str(error)[:300] if '恢复' in str(error) else '更新未完成，当前版本未切换：'+str(error)[:240]
-            self.last_update={'success':False,'error':str(error)[:300],'finished_at':datetime.now(timezone.utc).isoformat()}
-        finally:self.updating=False
+            try:
+                try:
+                    if was_active:
+                        self.network_off(preserve=True)
+                finally:
+                    self.current = old
+                    self.network = None
+                if was_active and not self.closing.is_set():
+                    self.reactivate()
+            except Exception as recovery:
+                raise RecoveryFailed('网络组件恢复未完成') from recovery
+            raise RolledBack('原网络组件已恢复') from error
+
+    def read_update_result(self):
+        try:
+            record = json.loads((self.private/'last-update.json').read_text(encoding='utf-8'))
+            if isinstance(record,dict) and isinstance(record.get('success'),bool):
+                return record
+        except (OSError,ValueError):
+            pass
+        return None
+
+    def progress(self, stage):
+        self.update_stage = stage
+
+    def update_record(self, result, error=None, **extra):
+        return {'result':result,'success':error is None,'version':self.current['version'],
+                'network_version':self.network_release()['version'],
+                'stage':self.update_stage,'finished_at':datetime.now(timezone.utc).isoformat(),
+                **({'error':error} if error else {}),**extra}
+
+    def update_job(self,force=False,geo=False):
+        self.progress('读取 GeoFiles 清单' if geo else '检查客户端版本')
+        before = {'previous_version':self.current['version'],
+                  'previous_network_version':self.network_release()['version'],
+                  'kind':'geo' if geo else 'upstream'}
+        try:
+            self.message='正在更新 GeoFiles' if geo else '正在检查官方稳定版'
+            atom_json(self.private/'last-update.json',self.update_record('interrupted','上次更新中断，请重新检查版本'))
+            if geo:
+                total,changed = geofiles.run_worker(self.user,self.env,self.profile/'v2rayN',
+                                                   self.meta['socks_port'],self.closing,self.progress)
+                self.progress('GeoFiles 校验完成')
+                self.last_update=self.update_record('geo_updated' if changed else 'geo_current',
+                                                   total=total,changed=changed,**before)
+                self.message=f'GeoFiles 已核对 {total} 个文件，更新 {changed} 个'
+                return
+            # Keep the watchdog running during metadata checks and downloads.
+            staged=updater.stage(self.adapter,self.var/'releases',self.meta['socks_port'],
+                cancel=self.closing,compatibility_dir=self.base/'compat',progress=self.progress,
+                current=None if force else self.current,current_core=None if force else self.network_release())
+            with self.lock:
+                if self.closing.is_set():raise RuntimeError('Application is stopping')
+                if staged is None:
+                    result='current'
+                    self.message='客户端与网络组件均已是最新稳定版，无需重启'
+                elif staged['path']==self.current['path']:
+                    self.progress('切换并验证网络组件')
+                    self.switch_network_core(staged)
+                    result='network_updated'
+                    self.message='网络组件已更新，桌面未重启'
+                else:
+                    self.progress('切换客户端并验证启动状态')
+                    self.transaction(staged,self.sync_v2rayn_bin)
+                    result='updated'
+                    self.message='上游客户端已更新，用户配置已保留'
+                self.last_update=self.update_record(result,**before)
+        except Exception as error:
+            if isinstance(error,geofiles.GeoError):
+                result,reason='failed',geofiles.error_text(error)
+            elif isinstance(error,RecoveryFailed):
+                result,reason='recovery_failed','自动恢复未完成，请检查客户端与接管状态'
+            elif isinstance(error,RolledBack):
+                result,reason='rolled_back','新版本启动或验证失败，已恢复原版本'
+            else:
+                result,reason='failed',updater.error_text(error)
+            self.message='更新失败，'+reason
+            self.last_update=self.update_record(result,reason,**before)
+        finally:
+            try:
+                atom_json(self.private/'last-update.json',self.last_update)
+            except OSError:
+                self.message+='。最近结果无法写入磁盘'
+            finally:
+                self.updating=False
 
     def verify_desktop(self,require_proxy=False):
         deadline=time.monotonic()+60
+        gui_since=None
+        good_probes=0
         while time.monotonic()<deadline:
+            if self.closing.is_set():raise RuntimeError('Application is stopping')
             if self.status()['gui_running']:
-                time.sleep(4)
-                if self.status()['gui_running'] and (not require_proxy or self.proxy_ready()):return
+                now=time.monotonic()
+                if gui_since is None:gui_since=now
+                if require_proxy:
+                    good_probes=good_probes+1 if self.proxy_ready() else 0
+                if now-gui_since>=2 and (not require_proxy or good_probes>=2):return
+            else:
+                gui_since=None
+                good_probes=0
             time.sleep(.5)
         raise RuntimeError('Updated desktop failed startup health check')
 
     def rollback(self):
         previous=self.current.get('previous')
         if not previous:raise ValueError('没有可回滚版本')
-        snapshot=Path(previous['profile'])
-        if snapshot.parent!=self.private or snapshot.is_symlink() or not snapshot.is_dir():raise ValueError('Invalid rollback snapshot')
-        self.transaction(previous['release'],lambda:self.restore_profile(snapshot))
-        self.message='已回滚到上一个版本和配置';return self.status()
+        if previous.get('network_only'):
+            self.switch_network_core(previous['release'])
+            self.message='已回滚网络组件，桌面与配置保持不变'
+        else:
+            snapshot=Path(previous['profile'])
+            if snapshot.parent!=self.private or snapshot.is_symlink() or not snapshot.is_dir():raise ValueError('Invalid rollback snapshot')
+            self.transaction(previous['release'],lambda:self.restore_profile(snapshot))
+            self.message='已回滚到上一个版本和配置'
+        self.progress('回滚完成')
+        self.last_update=self.update_record('rollback',network_only=bool(previous.get('network_only')))
+        try:
+            atom_json(self.private/'last-update.json',self.last_update)
+        except OSError:
+            self.message+='。最近结果无法写入磁盘'
+        return self.status()
 
     def import_nodes(self,request):
         content=request.get('content','')
@@ -361,7 +540,8 @@ class Supervisor:
         if action=='check_update':return self.check_update()
         with self.lock:
             if self.closing.is_set():raise ValueError('应用正在停止')
-            if self.updating:raise ValueError('更新进行中，请稍后操作')
+            if self.updating and action!='network_off':
+                raise ValueError('更新进行中，请稍后操作')
             if action=='change_password':
                 from runtime.credentials import change_password
                 return change_password(self.var,self.app,request.get('current_password'),request.get('new_password'),expected_revision=request.get('expected_revision'))
@@ -369,15 +549,24 @@ class Supervisor:
                 # new_password None switches to open access; the portal already checked the session.
                 from runtime.credentials import set_access
                 return set_access(self.var,self.app,request.get('current_password'),request.get('new_password'),expected_revision=request.get('expected_revision'))
-            if action=='update':
-                self.updating=True;threading.Thread(target=self.update_job,args=(bool(request.get('force',False)),)).start();return {'updating':True,'message':'已开始更新'}
+            if action in ('update','update_geo'):
+                geo=action=='update_geo'
+                if geo and self.app!='v2rayn':raise ValueError('只有 v2rayN 支持 GeoFiles 更新')
+                self.progress('读取 GeoFiles 清单' if geo else '检查客户端版本')
+                self.updating=True
+                try:
+                    threading.Thread(target=self.update_job,args=(bool(request.get('force',False)),geo)).start()
+                except Exception:
+                    self.updating=False
+                    raise
+                return {'updating':True,'message':'已开始更新 GeoFiles' if geo else '已开始检查版本'}
             if action=='restart':
-                was=self.status()['network_active']
+                was=self.takeover_requested()
                 try:
                     self.network_off(preserve=True);self.stop_process('desktop');self.start_desktop()
                     self.verify_desktop(require_proxy=was)
                     if self.closing.is_set():raise RuntimeError('Application is stopping')
-                    if was:self.network_on()
+                    if was:self.reactivate()
                 except Exception as error:
                     self.message='客户端重启未完成，请检查客户端和网络接管状态：'+str(error)[:180]
                     raise RuntimeError(self.message) from error
@@ -405,10 +594,13 @@ class Supervisor:
         if not self.lock.acquire(blocking=False):return
         try:
             result=self.network_controller().maintain()
-            if result.get('phase')=='error':
-                self.message=('网络接管已停止，直连已恢复：' if result.get('cleanup_verified') else '网络恢复未完成：')+str(result.get('last_error',''))[:150]
+            if result.get('phase')=='error' and result.get('owned',True):
+                reason=result.get('last_error','')
+                if reason==SOCKS_DISCONNECTED:reason='桌面代理服务已断开'
+                self.message=('网络接管已停止，直连已恢复：' if result.get('cleanup_verified') else '网络恢复未完成：')+str(reason)[:150]
             elif result.get('recovered') and result.get('cleanup_verified'):
                 self.message='网络接管已停止，直连已恢复'
+            self.restore_after_socks_loss(result)
         except Exception as error:self.message='网络恢复未完成：'+str(error)[:180]
         finally:self.lock.release()
 

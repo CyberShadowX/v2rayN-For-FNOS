@@ -43,3 +43,10 @@ a:focus-visible{outline:3px solid #abc4ff;outline-offset:3px;border-radius:3px}
 }
 @media(prefers-reduced-motion:reduce){.switch-thumb,.switch-track{transition:none}.switch-progress{animation:none}}
 #open-access{margin-top:8px}
+.geo-button{width:100%;margin-top:8px}
+#update-note,#network-note,#update-versions{overflow-wrap:anywhere;font-size:12px;line-height:1.65}
+#update-time{display:block;margin-top:5px;font-size:11px;color:#64748b}
+#update-time[hidden]{display:none}
+.state-label.error,#update-note.error{color:#a6342b}
+.state-label.active,.state-label.warn,.state-label.error{font-weight:600}
+.network-switch[data-state="reconnecting"] .switch-track,.network-switch[data-state="retrying"] .switch-track{background:#b27a26}

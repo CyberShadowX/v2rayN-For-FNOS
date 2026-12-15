@@ -30,6 +30,25 @@ class CompleteReleaseStagingTests(unittest.TestCase):
         destination.mkdir();binary=destination/'mihomo';binary.write_bytes(b'verified ELF bytes')
         return {'executable':str(binary)}
 
+    def test_no_update_checks_both_metadata_without_staging_any_bytes(self):
+        with patch.object(updater,'latest',side_effect=[self.gui,self.core]),patch.object(updater,'download') as download:
+            result=updater.stage(GuiAdapter(),self.releases,current={'path':'existing','version':'7.25.6'},
+                                 current_core={'version':'1.19.34'})
+        self.assertIsNone(result)
+        download.assert_not_called()
+        self.assertEqual(list(self.releases.iterdir()),[])
+
+    def test_helper_only_download_keeps_gui_and_its_own_updated_cores(self):
+        current={'version':'7.25.6','path':'installed'}
+        with patch.object(updater,'latest',side_effect=[self.gui,self.core]), \
+             patch.object(updater,'download',side_effect=self.download) as download, \
+             patch('adapters.mihomo.extract',side_effect=self.extract_core):
+            staged=updater.stage(GuiAdapter(),self.releases,current=current,current_core={'version':'1.19.33'})
+        self.assertEqual(staged['path'],current['path'])
+        self.assertEqual(staged['network_core']['version'],'1.19.34')
+        self.assertEqual([c.args[0] for c in download.call_args_list],[self.core])
+        self.assertFalse(list(self.releases.glob('*/payload')))
+
     def test_gui_and_helper_are_one_versioned_candidate(self):
         with patch.object(updater,'latest',side_effect=[self.gui,self.core]),patch.object(updater,'download',side_effect=self.download),patch('adapters.mihomo.extract',side_effect=self.extract_core):
             result=updater.stage(GuiAdapter(),self.releases)

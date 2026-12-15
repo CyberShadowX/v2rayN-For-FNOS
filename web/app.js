@@ -17,7 +17,8 @@ let reconnectTimer = null
 let reconnectCount = 0
 let pollTimer = null
 let toastTimer = null
-let previousUpdating = false
+let checkResult = null
+let fastPoll = null
 
 function setIdentity(value) {
   if (!['v2rayn', 'clash'].includes(value?.app)) return
@@ -25,6 +26,7 @@ function setIdentity(value) {
   document.title = identity.title
   document.querySelectorAll('[data-app-title]').forEach((node) => { node.textContent = identity.title })
   const v2rayn = identity.app === 'v2rayn'
+  $('update-geo').hidden = !v2rayn
   const option = document.createElement('option')
   option.value = v2rayn ? 'share-links' : 'clash'
   option.textContent = v2rayn ? '节点分享链接（每行一条）' : 'Clash / Mihomo YAML'
@@ -83,8 +85,9 @@ function showLogin(notice = '') {
   busyAction = ''
   statusEpoch++
   desktopEpoch++
-  previousUpdating = false
+  checkResult = null
   clearInterval(pollTimer)
+  clearInterval(fastPoll)
   clearTimeout(reconnectTimer)
   rfb?.disconnect()
   rfb = null
@@ -130,6 +133,7 @@ async function enterWorkspace() {
   setIdentity(session)
   renderAccess()
   status = {}
+  checkResult = null
   statusFresh = false
   statusEpoch++
   $('login').hidden = true
@@ -141,7 +145,9 @@ async function enterWorkspace() {
   if (!session) return
   connectDesktop()
   clearInterval(pollTimer)
-  pollTimer = setInterval(() => { refreshStatus().catch(() => {}) }, 4000)
+  clearInterval(fastPoll)
+  pollTimer = setInterval(() => { if (!status.updating) refreshStatus().catch(() => {}) }, 4000)
+  fastPoll = setInterval(() => { if (status.updating && !statusReaders) refreshStatus().catch(() => {}) }, 1000)
 }
 
 function networkView() {
@@ -160,6 +166,14 @@ function networkView() {
   if (pending) return { kind: 'pending', label: pending === 'starting' ? '正在启用…' : '正在关闭…',
     hint: '请等待后台确认，期间不能重复切换', checked: lastChecked,
     note: '操作完成后会按后台实际状态更新开关。局域网与远程管理连接保留保护规则。', blocked: true, pending: true }
+  if (phase === 'reconnecting' && !status.network_needs_recovery) {
+    return { kind: phase, label: '内核重连中', hint: '正在等待桌面代理恢复', checked: false, pending: true, blocked: true,
+      note: '暂时保留接管规则，外网可能短暂中断。持续断开将恢复直连。' }
+  }
+  if (phase === 'retrying' && status.network_cleanup_verified && !status.network_needs_recovery) {
+    return { kind: phase, label: '等待恢复', hint: '桌面代理就绪后自动接管', checked: false, pending: true, blocked: true,
+      note: '当前已恢复直连。90 秒内连续两次检测正常后，将尝试恢复接管。' }
+  }
   if (status.network_needs_recovery || (!lastChecked && status.network_cleanup_verified === false)) {
     return { kind: 'recovery', label: '待恢复', hint: '网络收尾尚未确认', checked: lastChecked,
       note: '请稍后重新确认状态；如持续未恢复，查看恢复与维护及使用说明。', blocked: true, pending: false }
@@ -170,7 +184,9 @@ function networkView() {
   }
   return { kind: lastChecked ? 'on' : 'off', label: lastChecked ? '已启用' : '未启用',
     hint: lastChecked ? '本应用正在接管 NAS 与 Docker' : '点击右侧开关启用接管', checked: lastChecked,
-    note: status.network_error || '局域网和远程管理连接按系统保护规则直连。', blocked: false, pending: false }
+    note: status.network_error?.includes('Desktop SOCKS service disconnected')
+      ? '桌面代理服务已断开，当前直连。请确认节点可用后重新开启。'
+      : status.network_error || '局域网和远程管理连接按系统保护规则直连。', blocked: false, pending: false }
 }
 
 function updateControls() {
@@ -178,6 +194,8 @@ function updateControls() {
   document.querySelectorAll('[data-mutation]').forEach((button) => { button.disabled = locked || !session })
   const view = networkView()
   $('network-toggle').disabled = locked || view.blocked || !session
+  $('cancel-recovery').hidden = !['reconnecting', 'retrying'].includes(view.kind)
+  $('cancel-recovery').disabled = Boolean(busyAction) || !session
   $('network-toggle').setAttribute('aria-disabled', String($('network-toggle').disabled))
   $('status-refresh').disabled = statusReaders > 0 || busyAction === 'password' || !session
   $('logout').disabled = Boolean(busyAction)
@@ -191,11 +209,61 @@ function updateControls() {
 function formatTime(value) {
   if (value && typeof value === 'object') {
     const when = value.finished_at ? formatTime(value.finished_at) : ''
-    return `${value.success ? '更新成功' : '更新未完成'}${when ? ' · ' + when : ''}`
+    return [updateSummary(value).label, when].filter(Boolean).join(' · ')
   }
   if (!value) return '暂无'
   const date = new Date(typeof value === 'number' && value < 1e12 ? value * 1000 : value)
   return Number.isNaN(date.valueOf()) ? String(value).slice(0, 70) : date.toLocaleString('zh-CN', { hour12: false })
+}
+
+function updateSummary(last) {
+  const geo = last.kind === 'geo' ? 'GeoFiles ' : ''
+  if (last.success !== true) {
+    const label = { rolled_back: '更新失败，已回滚', recovery_failed: '恢复未完成', interrupted: '更新中断' }[last.result] || geo + '更新失败'
+    return { label, kind: 'error', note: [last.stage, last.error || '请检查节点和当前版本后重试。'].filter(Boolean).join(' · ') }
+  }
+  const change = (before, after) => before && before !== after ? `${before} → ${after}` : after
+  const client = change(last.previous_version, last.version)
+  const helper = change(last.previous_network_version, last.network_version)
+  switch (last.result) {
+    case 'rollback':
+      return { label: '已回滚', note: last.network_only ? `已恢复网络组件 ${helper}，桌面保持运行。` : `已恢复客户端 ${client}、网络组件 ${helper} 和配置。` }
+    case 'current':
+      return { label: '已是最新', note: '客户端与网络组件均已是最新稳定版，无需重启。' }
+    case 'network_updated':
+      return { label: '更新成功', note: `网络组件 ${helper}。桌面未重启，节点和配置保持不变。` }
+    case 'geo_updated':
+    case 'geo_current':
+      return { label: last.changed ? 'GeoFiles 更新成功' : 'GeoFiles 已是最新',
+        note: `已校验 ${last.total}/${last.total}，更新 ${last.changed} 个文件。` +
+          (last.changed ? '新规则在内核下次重载时生效。' : '无需重启。') }
+    default:
+      return { label: '更新成功', note: [client && '客户端 ' + client, helper && '网络组件 ' + helper].filter(Boolean).join('，') || '客户端已更新。' }
+  }
+}
+
+function renderUpdate() {
+  const last = status.last_update
+  const versions = [status.version && '客户端 ' + status.version, status.network_version && '网络组件 ' + status.network_version]
+  $('update-versions').textContent = versions.filter(Boolean).join(' · ') || '检查客户端和网络组件的官方稳定版。'
+  let summary = { label: '未检查', note: session?.app === 'v2rayn'
+    ? '一键更新只下载有变化的组件。规则文件可单独更新，无需重启桌面。'
+    : '仅下载有变化的组件，保留节点与设置。' }
+  let showTime = false
+  if (!statusFresh) summary = { label: '状态待确认', kind: 'warn', note: '正在读取实际更新结果。' }
+  else if (status.updating) summary = { label: '正在更新…', kind: 'warn', note: status.update_stage || '正在检查版本，请稍候。' }
+  else if (busyAction === 'check_update') summary = { label: '正在检查…', note: '正在读取官方稳定版信息。' }
+  else if (checkResult) summary = checkResult
+  else if (last && typeof last === 'object') {
+    summary = updateSummary(last)
+    showTime = Boolean(last.finished_at)
+  }
+  $('update-state').textContent = summary.label
+  $('update-state').className = 'state-label ' + (summary.kind || (showTime ? 'active' : ''))
+  $('update-note').textContent = summary.note
+  $('update-note').classList.toggle('error', summary.kind === 'error')
+  $('update-time').hidden = !showTime
+  $('update-time').textContent = showTime ? '最近操作 · ' + formatTime(last.finished_at) : ''
 }
 
 function renderStatus() {
@@ -203,9 +271,9 @@ function renderStatus() {
   $('version-chip').textContent = status.version ? `上游 ${status.version}` : '版本待确认'
   $('network-chip').textContent = view.kind === 'on' ? '本机 + Docker 已接管'
     : view.kind === 'off' ? '网络接管未启用' : view.kind === 'other' ? view.hint : view.label
-  $('network-chip').className = `chip${view.kind === 'on' ? ' active' : ['unknown', 'pending', 'recovery'].includes(view.kind) ? ' warn' : ''}`
+  $('network-chip').className = `chip${view.kind === 'on' ? ' active' : view.pending || ['unknown','recovery'].includes(view.kind) ? ' warn' : ''}`
   $('network-state').textContent = view.label
-  $('network-state').className = `state-label${view.kind === 'on' ? ' active' : ['unknown', 'pending', 'recovery'].includes(view.kind) ? ' warn' : ''}`
+  $('network-state').className = `state-label${view.kind === 'on' ? ' active' : view.pending || ['unknown','recovery'].includes(view.kind) ? ' warn' : ''}`
   $('network-control-hint').textContent = view.hint
   $('network-note').textContent = view.note
   const toggle = $('network-toggle')
@@ -218,6 +286,7 @@ function renderStatus() {
   $('status-refresh').hidden = !['unknown', 'recovery'].includes(view.kind)
   $('gui-state').textContent = statusFresh ? (status.gui_running ? '正在运行' : '未运行') : '待确认'
   $('last-update').textContent = formatTime(status.last_update)
+  renderUpdate()
   $('supervisor-message').textContent = statusFresh ? (status.message || '') : '管理状态暂未确认，图形桌面可独立连接。'
   updateControls()
 }
@@ -236,18 +305,9 @@ async function refreshStatus() {
       throw new Error('应用返回的网络状态尚不能确认')
     }
     appliedSequence = sequence
+    if (next.updating || next.last_update?.finished_at !== status.last_update?.finished_at) checkResult = null
     status = next
     statusFresh = true
-    if (next.updating) {
-      $('update-state').textContent = '正在更新…'
-      $('update-note').textContent = '正在后台更新整套客户端，完成后会恢复图形桌面。'
-    } else if (previousUpdating) {
-      $('update-state').textContent = '更新流程结束'
-      $('update-note').textContent = next.message || '图形桌面正在恢复连接。'
-      reconnectCount = 0
-      connectDesktop()
-    }
-    previousUpdating = Boolean(next.updating)
     renderStatus()
     return next
   } catch (error) {
@@ -310,9 +370,11 @@ async function connectDesktop() {
 }
 
 async function runAction(action, body, success) {
-  if (!session || busyAction || status.updating) return
+  const cancelRecovery = action === 'network_off' && ['retrying','reconnecting'].includes(networkView().kind)
+  if (!session || busyAction || (status.updating && !cancelRecovery)) return
   const networkAction = ['network_on', 'network_off'].includes(action)
-  if (networkAction && networkView().blocked) return
+  if (networkAction && networkView().blocked && !cancelRecovery) return
+  if (['check_update','update','update_geo','rollback'].includes(action)) checkResult = null
   const actor = session
   busyAction = action
   statusEpoch++
@@ -329,19 +391,22 @@ async function runAction(action, body, success) {
     }
     if (action === 'check_update') {
       const coreOnly = result.network_available && result.current === result.latest
-      $('update-state').textContent = coreOnly ? '网络组件可更新' : result.available ? `可更新至 ${result.latest}` : '已是最新稳定版'
-      $('update-note').textContent = coreOnly ? '点击一键更新可同步新版网络组件，保留客户端与节点设置。'
-        : result.available ? `当前 ${result.current || status.version}，点击一键更新完成升级。` : '已检查客户端与网络组件的官方稳定版。'
+      checkResult = { label: coreOnly ? '网络组件可更新' : result.available ? `可更新至 ${result.latest}` : '已是最新稳定版',
+        note: coreOnly ? `网络组件 ${result.network_current} → ${result.network_latest}。一键更新只切换网络组件，桌面保持连接。`
+          : result.available ? '切换客户端时桌面和外网会短暂中断，完成后自动恢复。' : '客户端与网络组件均无需更新。' }
     } else if (action === 'import') { $('import-content').value = '' }
-    toast(result.message || (result.updating ? '更新已开始，完成后桌面会自动重连' : success) || '操作已返回')
+    toast(result.message || (result.updating ? '已开始更新' : success) || '操作已返回')
     await refreshStatus().catch((error) => { if (!error.authExpired) toast('操作已返回，但当前状态暂未确认，请重新读取。', true) })
-    if (session && ['restart', 'rollback', 'update'].includes(action) && !result.updating) {
+    if (session && ['restart', 'rollback'].includes(action) && $('desktop-placeholder').hidden === false) {
       reconnectCount = 0
       setTimeout(connectDesktop, 1500)
     }
   } catch (error) {
     statusEpoch++
     if (session !== actor) return
+    if (['check_update','update','update_geo'].includes(action)) {
+      checkResult = { label: action === 'check_update' ? '检查失败' : '请求未确认', kind: 'error', note: error.message }
+    }
     if (networkAction) { statusFresh = false; renderStatus() }
     toast(error.message, true)
     await refreshStatus().catch(() => {})
@@ -375,7 +440,9 @@ $('fullscreen').addEventListener('click', () => {
 })
 $('status-refresh').addEventListener('click', () => { refreshStatus().catch((error) => toast(error.message, true)) })
 $('check-update').addEventListener('click', () => runAction('check_update', undefined, '已检查上游稳定版'))
-$('update').addEventListener('click', () => runAction('update', undefined, '更新流程已完成'))
+$('update').addEventListener('click', () => runAction('update'))
+$('update-geo').addEventListener('click', () => runAction('update_geo'))
+$('cancel-recovery').addEventListener('click', () => runAction('network_off', undefined, '已取消自动恢复'))
 $('network-toggle').addEventListener('click', () => {
   const view = networkView()
   if (view.blocked) return

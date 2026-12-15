@@ -2,7 +2,7 @@
 
 [返回首页](../README.md) · [使用指南](USER_GUIDE.md) · [访问密码](ACCESS.md)
 
-本指南适用于 **v2rayN For FNOS v1.0.7**，manifest 最低 fnOS 声明为 1.2.1010，本轮实测 fnOS 1.2.1202 / Debian 12 / x86_64。具体平台验收范围见[验证说明](VALIDATION.md)。
+本指南适用于 **v2rayN For FNOS v1.0.8**，manifest 最低 fnOS 声明为 1.2.1010，本轮实测 fnOS 1.2.1202 / Debian 12 / x86_64。具体平台验收范围见[验证说明](VALIDATION.md)。
 
 ## 安装前准备
 
@@ -15,20 +15,20 @@
 
 ## 下载并校验
 
-1. 打开 [v1.0.7 发布页](https://github.com/CyberShadowX/v2rayN-For-FNOS/releases/tag/v1.0.7)。
-2. 下载 `fnv2rayn-1.0.7-x86.fpk` 和 `SHA256SUMS.txt`。
+1. 打开 [v1.0.8 发布页](https://github.com/CyberShadowX/v2rayN-For-FNOS/releases/tag/v1.0.8)。
+2. 下载 `fnv2rayn-1.0.8-x86.fpk` 和 `SHA256SUMS.txt`。
 3. 计算 SHA-256，与清单中同名文件核对。
 
 Windows PowerShell：
 
 ```powershell
-Get-FileHash -Algorithm SHA256 ./fnv2rayn-1.0.7-x86.fpk
+Get-FileHash -Algorithm SHA256 ./fnv2rayn-1.0.8-x86.fpk
 ```
 
 Linux：
 
 ```bash
-sha256sum ./fnv2rayn-1.0.7-x86.fpk
+sha256sum ./fnv2rayn-1.0.8-x86.fpk
 ```
 
 ## 在飞牛中安装

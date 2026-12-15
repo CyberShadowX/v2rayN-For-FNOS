@@ -2,7 +2,7 @@
 
 [返回首页](../README.md) · [第三方来源](THIRD_PARTY.md)
 
-两个公开仓库使用相同的封装框架和测试集，分别通过 `publication.json` 选择默认应用。本仓库默认目标为 **`v2rayn`**，输出 `fnv2rayn-1.0.7-x86.fpk`。
+两个公开仓库使用相同的封装框架和测试集，分别通过 `publication.json` 选择默认应用。本仓库默认目标为 **`v2rayn`**，输出 `fnv2rayn-1.0.8-x86.fpk`。
 
 ## 构建环境
 
@@ -13,7 +13,7 @@
 | Python 依赖 | `requirements-build.txt`：Pillow、aiohttp 与 PyYAML |
 | fnpack | 1.2.3，准备脚本校验指定来源与摘要 |
 | 最低 fnOS 声明 | manifest：1.2.1010 |
-| 本轮实测环境 | fnOS 1.2.1011 / Debian 12 / x86_64 |
+| 本轮实测环境 | fnOS 1.2.1202 / Debian 12 / x86_64 |
 
 本项目构建的是 Linux NAS 应用；在 Windows 上打包不代表客户端可作为 Windows 程序安装。其他构建操作系统的完整打包流程未验证。
 

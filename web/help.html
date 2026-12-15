@@ -24,7 +24,7 @@
 </head>
 <body>
   <main class="guide">
-    <header class="guide-header"><img class="app-mark" src="/assets/icon-256.png" width="48" height="48" alt=""><div><h1>使用说明</h1><p class="hint">飞牛封装 1.0.7 · 本页随安装包提供，可离线阅读</p></div></header>
+    <header class="guide-header"><img class="app-mark" src="/assets/icon-256.png" width="48" height="48" alt=""><div><h1>使用说明</h1><p class="hint">飞牛封装 1.0.8 · 本页随安装包提供，可离线阅读</p></div></header>
     <p><a href="/">返回应用</a></p>
     <nav class="guide-nav" aria-label="说明目录"><a href="#modes">日常设置</a><a href="#network">网络开关与切换</a><a href="#import">导入配置</a><a href="#updates">更新与回滚</a><a href="#access">访问方式</a><a href="#recovery">恢复与反馈</a></nav>
 
@@ -50,6 +50,8 @@
         <li><strong>正在启用／关闭：</strong>等待后台确认后再操作。</li>
         <li><strong>状态待确认／待恢复：</strong>先看提示并重新读取状态，不凭颜色判断已经恢复直连。</li>
         <li><strong>其他客户端接管：</strong>先去对应客户端关闭 NAS 网络，再切换到当前客户端。</li>
+        <li><strong>内核重连中</strong> 时 v2rayN 保留接管规则约 12 秒，外网可能短暂中断。若持续断开，封装会尝试恢复直连。</li>
+        <li><strong>等待恢复</strong> 表示当前已直连。90 秒内连续两次确认本地代理正常后，最多尝试接管一次。可按“取消自动恢复”保持关闭。手动关闭或其他应用已接管时不会抢占。</li>
       </ul>
       <p>刷新页面会读取后台的实际状态。原版图形桌面已连接，与 NAS 网络是否接管，是两项独立状态。</p>
       <ol><li>在当前持有接管的应用中关闭“NAS 网络”，等待后台确认退出。</li><li>在另一客户端选择并激活节点。</li><li>开启另一客户端的 NAS 网络，核对本机、需要使用代理的容器和管理连接。</li></ol>
@@ -65,13 +67,15 @@
     </section>
 
     <section id="updates" class="guide-card">
-      <h2>两种更新与回滚</h2>
+      <h2>更新与回滚</h2>
       <table class="guide-table"><thead><tr><th>操作</th><th>范围</th></tr></thead><tbody>
-        <tr><td>右侧“检查更新／一键更新”</td><td>官方稳定客户端整包、随附内核和资源、独立网络组件</td></tr>
+        <tr><td>右侧“检查更新／一键更新”</td><td>先查官方版本。当前已是最新时跳过下载和重启。仅独立网络组件更新时桌面保持运行，切换过程中外网可能短暂中断。</td></tr>
+        <tr><td>右侧“单独更新 GeoFiles”</td><td>v2rayN 默认源适用。显示文件名和进度，失败项单独重试，全部校验通过后才替换变更的文件。桌面不重启，规则在内核下次重载时生效。</td></tr>
         <tr><td>飞牛应用中心安装新 FPK</td><td>右侧网页、密码管理、网络管理、适配及安装生命周期等封装功能</td></tr>
-        <tr><td>“回滚版本”</td><td>恢复保留的程序、网络组件及对应配置快照</td></tr>
+        <tr><td>“回滚版本”</td><td>整包升级恢复程序和对应配置快照。仅网络组件升级时只回滚该组件。GeoFiles 单独更新不创建版本回滚点。</td></tr>
       </tbody></table>
-      <p>上游更新不会改变 FPK 封装版本号；网页的新功能需新版 FPK。使用封装更新入口，让程序切换、配置快照和恢复流程配合。更新期间桌面与代理连接可能短暂中断。</p>
+      <p>先在客户端选择可用节点。右侧更新经本机代理下载，连接失败时检查节点再重试。不要同时操作左侧原版更新和右侧更新。自定义规则源请在原版窗口更新。原版显示 18/20 时可能仍在等待剩余文件连接。</p>
+      <p>整包升级会更新客户端及随附内核和资源，桌面及外网可能短暂中断。完成后查看右侧结果、时间和网络接管状态。上游更新不会改变飞牛封装版本号。</p>
       <p>回滚前先单独保存更新后仍想保留的配置变更。完成后核对界面版本、节点、网络接管及本机和容器访问。</p>
     </section>
 

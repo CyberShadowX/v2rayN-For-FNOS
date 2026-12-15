@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/CyberShadowX/v2rayN-For-FNOS/releases/tag/v1.0.7"><strong>下载 v1.0.7</strong></a> ·
+  <a href="https://github.com/CyberShadowX/v2rayN-For-FNOS/releases/tag/v1.0.8"><strong>下载 v1.0.8</strong></a> ·
   <a href="docs/INSTALL.md">安装指南</a> ·
   <a href="docs/USER_GUIDE.md">模式与日常使用</a> ·
   <a href="docs/ACCESS.md">访问方式</a> ·
@@ -16,7 +16,7 @@
 
 [![源码与浏览器检查](https://github.com/CyberShadowX/v2rayN-For-FNOS/actions/workflows/checks.yml/badge.svg?branch=main)](https://github.com/CyberShadowX/v2rayN-For-FNOS/actions/workflows/checks.yml)
 
-v1.0.7 支持免密码打开，也可以设置自己记得住的密码，并可在飞牛「应用设置」中随时修改。[查看更新与验证范围](docs/VALIDATION.md)。
+**v1.0.8** 新增「单独更新 GeoFiles」。规则下载会显示进度和重试文件，已是最新版时一键更新会跳过重启。内核短暂重载时，NAS 接管可自动恢复。[查看更新与验证范围](docs/VALIDATION.md)。
 
 ## 功能一览
 
@@ -39,12 +39,12 @@ v1.0.7 支持免密码打开，也可以设置自己记得住的密码，并可�
 
 | 项目 | 配置 |
 | --- | --- |
-| 封装版本 | v1.0.7 |
+| 封装版本 | v1.0.8 |
 | 本轮实测系统 | fnOS 1.2.1202 / Debian 12 |
 | 最低 fnOS 声明 | 1.2.1010（manifest） |
 | CPU 架构 | x86_64 / amd64 |
 | 随包 v2rayN | 7.25.6 |
-| 独立网络组件 | Mihomo 1.19.34 |
+| 随包独立网络组件 | Mihomo 1.19.34 |
 | HTTPS 入口 | 18111 |
 | 安装格式 | FPK 原生应用 |
 
@@ -52,7 +52,7 @@ v1.0.7 支持免密码打开，也可以设置自己记得住的密码，并可�
 
 ## 三步开始
 
-1. 从 [Release](https://github.com/CyberShadowX/v2rayN-For-FNOS/releases/tag/v1.0.7) 下载 `fnv2rayn-1.0.7-x86.fpk`，核对同页 SHA-256 清单，再通过飞牛应用中心手动安装。
+1. 从 [Release](https://github.com/CyberShadowX/v2rayN-For-FNOS/releases/tag/v1.0.8) 下载 `fnv2rayn-1.0.8-x86.fpk`，核对同页 SHA-256 清单，再通过飞牛应用中心手动安装。
 2. 点击飞牛桌面图标，或打开 `https://<NAS地址>:18111/`。安装向导中「访问密码」留空即直接进入；设置了密码则输入你自己的密码，详见[访问方式](docs/ACCESS.md)。
 3. 在原版客户端导入并激活可用线路，按下面的推荐设置开启右侧 **NAS 网络**。
 
@@ -67,11 +67,12 @@ V4 是路由规则版本，与 IPv4／IPv6 开关不同。若 NAS 中曾自动�
 
 两个软件之间切换时，先关闭当前接管，再开启 [Clash Verge Rev](https://github.com/CyberShadowX/Clash-Verge-For-FNOS) 的接管。完整解释见[模式与日常使用](docs/USER_GUIDE.md)。
 
-## 两种更新
+## 如何更新
 
 | 操作 | 更新范围 |
 | --- | --- |
-| 右侧“检查更新／一键更新” | 官方客户端、随附内核/资源及独立网络组件 |
+| 右侧“单独更新 GeoFiles” | 更新默认规则文件，完成后不自动重启。自定义来源仍在原版客户端更新 |
+| 右侧“检查更新／一键更新” | 检查官方稳定版。只更新有变化的组件，保留最近一次操作结果 |
 | 飞牛应用中心安装新版 FPK | 网页界面、网络管理、密码管理和封装逻辑 |
 
 上游更新不会改变 FPK 版本号；网页新功能通过新版 FPK 交付。更新和回滚步骤见[更新指南](docs/UPDATE.md)。

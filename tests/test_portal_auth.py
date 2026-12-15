@@ -460,6 +460,19 @@ class PortalAuthTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status,400);other.supervisor.assert_not_awaited()
         response=await client.post("/api/import",json={"format":"clash","content":"proxies: []"},headers=headers)
         self.assertEqual(response.status,200)
+        other.supervisor.reset_mock()
+        denied=await client.post('/api/update_geo',headers=headers)
+        self.assertEqual(denied.status,404)
+        other.supervisor.assert_not_awaited()
+
+    async def test_geofiles_is_a_protected_v2rayn_action_without_user_supplied_sources(self):
+        _,_,headers,_=await self.login()
+        denied=await self.client.post('/api/update_geo',headers={'Origin':self.origin})
+        self.assertIn(denied.status,(401,403))
+        accepted=await self.client.post('/api/update_geo',headers=headers,json={'url':'https://private.invalid/'})
+        self.assertEqual(accepted.status,200)
+        self.assertEqual(self.calls[-1],('update_geo',{'timeout':1200}))
+        self.assertEqual(len([x for x in self.calls if x[0]=='update_geo']),1)
 
     async def test_status_preserves_network_state_fields_but_never_secret_fields(self):
         _,_,headers,_=await self.login();response=await self.client.get("/api/status",headers=headers)

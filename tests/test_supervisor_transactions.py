@@ -26,7 +26,9 @@ class TransactionTests(unittest.TestCase):
         s.closing=threading.Event();s.lock=threading.RLock();s.meta={'socks_port':10808};s.adapter=Mock();s.var=root
         s.network=None;s.updating=True;s.last_update=None;s.message='';s.account=types.SimpleNamespace(pw_uid=1,pw_gid=1)
         s.active=True;s.desktop=True
-        s.status=Mock(side_effect=lambda:{'network_active':s.active,'gui_running':s.desktop})
+        s.app='v2rayn'
+        s.status=Mock(side_effect=lambda:{'network_active':s.active,'gui_running':s.desktop,
+              'network_owner':s.app if s.active else None,'network_phase':'active' if s.active else 'stopped'})
         s.proxy_ready=Mock(return_value=True)
         s.network_off=Mock(side_effect=lambda **kw:setattr(s,'active',False))
         s.network_on=Mock(side_effect=lambda:setattr(s,'active',True))
@@ -53,13 +55,79 @@ class TransactionTests(unittest.TestCase):
         self.assertTrue(self.s.last_update['success'])
 
     def test_same_gui_and_helper_versions_do_not_stop_desktop(self):
-        stage=self.s.var/'candidate';(stage/'payload').mkdir(parents=True)
         self.s.current['network_core']={'path':'old-helper','version':'1.19.34'}
-        staged={'path':str(stage/'payload'),'version':'1.0.0','network_core':{'path':'new-helper','version':'1.19.34'}}
         self.s.transaction=Mock()
-        with patch('runtime.supervisor.updater.stage',return_value=staged):self.s.update_job()
+        with patch('runtime.supervisor.updater.stage',return_value=None) as stage:self.s.update_job()
+        self.assertEqual(stage.call_args.kwargs['current'],self.s.current)
+        self.assertEqual(stage.call_args.kwargs['current_core'],self.s.network_release())
         self.s.transaction.assert_not_called();self.s.stop_process.assert_not_called()
-        self.assertFalse(stage.exists())
+
+    def test_noop_persists_accurate_result_and_replaces_an_old_failure(self):
+        self.s.last_update={'success':False,'error':'unreachable'}
+        with patch('runtime.supervisor.updater.stage',return_value=None):
+            self.s.update_job()
+        self.assertEqual(self.s.last_update['result'],'current')
+        self.assertTrue(self.s.last_update['success'])
+        self.assertEqual(json.loads((self.s.private/'last-update.json').read_text()),self.s.last_update)
+        self.s.network_off.assert_not_called();self.s.stop_process.assert_not_called()
+
+    def test_failure_is_sanitized_keeps_stage_and_records_unchanged_version(self):
+        def fail(*args,**kwargs):
+            kwargs['progress']('下载网络组件')
+            raise OSError('TLS/SSL EOF https://invalid.example/?secret=private-marker')
+        with patch('runtime.supervisor.updater.stage',side_effect=fail):
+            self.s.update_job()
+        last=self.s.last_update
+        self.assertFalse(last['success']);self.assertEqual(last['version'],'1.0.0')
+        self.assertIn('TLS',last['error']);self.assertEqual(last['stage'],'下载网络组件')
+        self.assertNotIn('private-marker',str(last)+self.s.message)
+        self.s.network_off.assert_not_called();self.s.stop_process.assert_not_called()
+
+    def test_live_helper_only_upgrade_and_rollback_never_restart_desktop(self):
+        self.s.current['network_core']={'path':'old-helper','version':'1.19.34'}
+        staged={**self.s.current,'network_core':{'path':'new-helper','version':'1.19.35'}}
+        with patch('runtime.supervisor.updater.stage',return_value=staged):self.s.update_job()
+        self.assertEqual(self.s.last_update['result'],'network_updated')
+        self.assertEqual(self.s.network_release()['version'],'1.19.35')
+        self.assertTrue(self.s.active)
+        self.s.rollback()
+        self.assertEqual(self.s.network_release()['version'],'1.19.34')
+        self.assertEqual(self.s.read_update_result()['result'],'rollback')
+        self.assertEqual(self.s.last_update['network_version'],'1.19.34')
+        self.assertTrue(self.s.active);self.s.stop_process.assert_not_called()
+        self.s.sync_v2rayn_bin.assert_not_called();self.s.start_desktop.assert_not_called()
+
+    def test_helper_activation_failure_restores_old_helper_without_touching_desktop(self):
+        self.s.current['network_core']={'path':'old','version':'1.19.34'}
+        original=self.s.network_on.side_effect
+        self.s.network_on.side_effect=lambda:original() if self.s.network_release()['path']=='old' else self.fail('new helper startup failed')
+        staged={**self.s.current,'network_core':{'path':'new','version':'1.19.35'}}
+        with patch('runtime.supervisor.updater.stage',return_value=staged):self.s.update_job()
+        self.assertEqual(self.s.last_update['result'],'rolled_back')
+        self.assertEqual(self.s.network_release()['path'],'old')
+        self.assertTrue(self.s.active);self.s.stop_process.assert_not_called()
+
+    def test_failed_candidate_cleanup_never_advertises_uncommitted_version(self):
+        s=self.s
+        s.current['network_core']={'path':'old','version':'1.19.34'}
+        s.network_on.side_effect=OSError('start failed')
+        s.network_off.side_effect=[None,OSError('cleanup failed')]
+        staged={**s.current,'network_core':{'path':'new','version':'1.19.35'}}
+        with patch('runtime.supervisor.updater.stage',return_value=staged):s.update_job()
+        self.assertEqual(s.last_update['result'],'recovery_failed')
+        self.assertEqual(s.network_release()['version'],'1.19.34')
+        self.assertEqual(s.last_update['network_version'],'1.19.34')
+        self.assertEqual(s.network_on.call_count,1)
+
+    def test_network_start_without_real_ownership_does_not_commit_helper(self):
+        s=self.s
+        s.current['network_core']={'path':'old','version':'1.19.34'}
+        s.network_on.side_effect=[{'network_active':False,'network_phase':'error'},OSError('failed')]
+        staged={**s.current,'network_core':{'path':'new','version':'1.19.35'}}
+        with patch('runtime.supervisor.updater.stage',return_value=staged):s.update_job()
+        self.assertFalse(s.last_update['success'])
+        self.assertFalse(s.current_file.exists())
+        self.assertEqual(s.network_release()['version'],'1.19.34')
 
     def test_failed_change_restores_config_and_network(self):
         self.s.current['network_core']={'path':'old-helper','version':'1.19.34'}
@@ -223,10 +291,22 @@ class TransactionTests(unittest.TestCase):
         with patch('runtime.supervisor.time.monotonic',side_effect=lambda:clock[0]), \
              patch('runtime.supervisor.time.sleep',side_effect=lambda seconds:clock.__setitem__(0,clock[0]+seconds)):
             result=s.action({'action':'restart'})
-        self.assertEqual(events,[('off',{'preserve':True}),('stop','desktop'),('start',),
-                                 ('verify',{'require_proxy':True}),('proxy',False),('proxy',False),('proxy',True),('on',)])
+        self.assertEqual(events[:4],[('off',{'preserve':True}),('stop','desktop'),('start',),
+                                     ('verify',{'require_proxy':True})])
+        self.assertIn(('proxy',False),events)
+        self.assertEqual(events[-3:],[('proxy',True),('proxy',True),('on',)])
+        self.assertLessEqual(clock[0],10)
         self.assertTrue(result['network_active']);self.assertTrue(json.loads(preference.read_text())['enabled'])
         self.assertIn('网络接管已恢复',s.message)
+
+    def test_desktop_readiness_restarts_stability_window_if_gui_exits(self):
+        clock=[0.]
+        self.s.status.side_effect=lambda: {'gui_running':clock[0]!=1.5}
+        with patch('runtime.supervisor.time.monotonic',side_effect=lambda:clock[0]), \
+             patch('runtime.supervisor.time.sleep',side_effect=lambda seconds:clock.__setitem__(0,clock[0]+seconds)):
+            Supervisor.verify_desktop(self.s,require_proxy=False)
+        self.assertGreaterEqual(clock[0],4.)
+        self.assertGreaterEqual(self.s.status.call_count,8)
 
     def test_restart_proxy_timeout_leaves_network_off_and_preserves_enabled_preference(self):
         s=self.s;s.updating=False;clock=[0.0]

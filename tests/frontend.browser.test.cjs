@@ -10,7 +10,7 @@ const { chromium } = require(process.env.FNOS_PLAYWRIGHT_MODULE || 'playwright')
 const root = path.resolve(__dirname, '..')
 const pixel = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64')
 const rfb = `export default class RFB extends EventTarget {
-  constructor() { super(); setTimeout(() => this.dispatchEvent(new Event('connect')), 0) }
+  constructor() { super(); window.desktopConnections = (window.desktopConnections || 0) + 1; setTimeout(() => this.dispatchEvent(new Event('connect')), 0) }
   disconnect() {} sendCredentials() {}
 }`
 let server, base, browser, context, page, fixture
@@ -76,6 +76,9 @@ before(async () => {
       assert.equal(request.headers['x-csrf-token'], 'browser-fixture-csrf')
       const value = await body(request)
       fixture.posts.push({ action: url.pathname, value })
+      if (['/api/update','/api/update_geo','/api/check_update'].includes(url.pathname) && fixture.onUpdate) {
+        await fixture.onUpdate(url.pathname, response); return
+      }
       if (url.pathname === '/api/password') {
         if (fixture.onPassword) { await fixture.onPassword(value, response); return }
         if (fixture.open) assert.equal(value.current_password, undefined)
@@ -141,6 +144,88 @@ async function screenshot(name) {
   await fs.mkdir(folder, { recursive: true })
   await page.screenshot({ path: path.join(folder, name + '.png'), fullPage: true, animations: 'disabled' })
 }
+
+test('a failed background update reports failure even after the network message changes', async () => {
+  fixture.status = status({ updating: true })
+  await open()
+  const label = page.locator('#update-state')
+  assert.match(await label.textContent(), /正在更新/)
+  fixture.status = status({ last_update: { success: false, error: '<urlopen error TLS/SSL connection has been closed (EOF)>',
+    finished_at: '2026-01-01T08:30:00.000000+00:00' }, message: '本机与 Docker 网络接管已启动' })
+  const refreshed = page.waitForResponse('**/api/status')
+  await page.clock.fastForward(4001)
+  await refreshed
+  await page.waitForFunction(() => !document.getElementById('update-state').textContent.includes('正在更新'))
+  assert.match(await label.textContent(), /更新失败/)
+  assert.match(await page.locator('#update-note').textContent(), /TLS/)
+  await page.reload()
+  await confirm('off')
+  assert.match(await label.textContent(), /更新失败/)
+})
+
+test('a fast no-op update is visible without seeing a busy poll or reconnecting the desktop', async () => {
+  fixture.onUpdate = async (action,response) => {
+    if (action === '/api/check_update') { json(response,{available:true,latest:'7.25.7'}); return }
+    fixture.status = status({last_update:{success:true,result:'current',version:'7.25.6',network_version:'1.19.35'}})
+    json(response,{updating:true})
+  }
+  await open()
+  await page.locator('#check-update').click()
+  await page.waitForFunction(() => document.querySelector('#update-state').textContent.includes('7.25.7'))
+  await page.locator('#update').click()
+  await page.waitForFunction(() => document.querySelector('#update-state').textContent.includes('已是最新'))
+  await page.clock.fastForward(5000)
+  assert.match(await page.locator('#update-note').textContent(), /无需重启/)
+  assert.equal(await page.evaluate(() => window.desktopConnections),1)
+})
+
+test('GeoFiles reports the actual file, progress and successful count without a desktop reconnect', async () => {
+  fixture.onUpdate = async (action,response) => {
+    fixture.status = status({updating:true,update_stage:'GeoFiles 18/20 · geosite-greatfire.srs · 重试 1/3'})
+    json(response,{updating:true})
+  }
+  await open()
+  await page.locator('#update-geo').click()
+  await page.waitForFunction(() => document.querySelector('#update-note').textContent.includes('18/20'))
+  assert.match(await page.locator('#update-note').textContent(), /geosite-greatfire.srs/)
+  assert.equal(await page.locator('#update').isDisabled(),true)
+  assert.equal(fixture.posts[0].action,'/api/update_geo')
+  fixture.status = status({last_update:{success:true,result:'geo_updated',kind:'geo',total:20,changed:2}})
+  await page.clock.fastForward(4001)
+  await page.waitForFunction(() => document.querySelector('#update-state').textContent.includes('更新成功'))
+  assert.match(await page.locator('#update-note').textContent(), /20.*2/)
+  assert.equal(await page.evaluate(() => window.desktopConnections),1)
+  fixture.app='clash'; fixture.status=status()
+  await page.reload()
+  await confirm('off')
+  assert.equal(await page.locator('#update-geo').isVisible(),false)
+})
+
+test('a transient SOCKS loss and verified direct fallback show distinct cancellable states', async () => {
+  fixture.status = status({network_owner:'v2rayn',network_phase:'reconnecting',network_cleanup_verified:false})
+  await open('reconnecting')
+  assert.match(await page.locator('#network-note').textContent(),/保留/)
+  fixture.status = status({network_phase:'retrying',network_cleanup_verified:true})
+  await page.clock.fastForward(4001)
+  await confirm('retrying')
+  assert.match(await page.locator('#network-note').textContent(),/直连/)
+  await page.locator('#cancel-recovery').click()
+  await confirm('off')
+  assert.deepEqual(fixture.posts.map(p => p.action),['/api/network_off'])
+})
+
+test('network-only success and rollback label the actual component and do not reuse a stale result', async () => {
+  fixture.status = status({last_update:{success:true,result:'network_updated',version:'7.25.6',
+    previous_network_version:'1.19.34',network_version:'1.19.35',finished_at:'2026-01-01T00:00:00Z'}})
+  await open()
+  assert.match(await page.locator('#update-state').textContent(), /更新成功/)
+  assert.match(await page.locator('#update-note').textContent(), /1\.19\.34.*1\.19\.35/)
+  fixture.status = status({last_update:{success:false,result:'rolled_back',error:'新版本启动失败，已恢复原版本',
+    finished_at:'2026-01-02T00:00:00Z'}})
+  await page.clock.fastForward(4001)
+  await page.waitForFunction(() => document.querySelector('#update-state').textContent.includes('已回滚'))
+  assert.match(await page.locator('#update-note').textContent(), /已恢复原版本/)
+})
 
 test('a confirmed switch is operable in both directions and supports keyboard input', async () => {
   await open()

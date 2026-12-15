@@ -50,14 +50,17 @@
             <button id="network-toggle" class="network-switch is-unknown" type="button" role="switch" aria-checked="false" aria-label="网络接管，状态待确认" aria-describedby="network-control-hint network-note" aria-busy="false" data-mutation disabled><span class="switch-track" aria-hidden="true"><span class="switch-thumb"><span class="switch-progress"></span></span></span></button>
           </div>
           <p id="network-note" class="small-note">局域网和远程管理连接按系统保护规则直连。</p>
+          <button id="cancel-recovery" class="button compact status-refresh" type="button" hidden>取消自动恢复</button>
           <button id="status-refresh" class="button compact status-refresh" type="button">重新确认状态</button>
         </section>
 
         <section class="management-card">
-          <div class="section-label"><h2>上游更新</h2><span id="update-state" class="state-label">未检查</span></div>
-          <p class="muted">下载官方稳定版，更新完整客户端和随附内核，保留节点与设置。</p>
+          <div class="section-label"><h2>上游更新</h2><span id="update-state" class="state-label" role="status" aria-live="polite">未检查</span></div>
+          <p class="muted" id="update-versions">检查客户端与独立网络组件的官方稳定版。</p>
           <div class="button-pair"><button id="check-update" class="button" data-mutation>检查更新</button><button id="update" class="button primary" data-mutation>一键更新</button></div>
-          <p id="update-note" class="small-note">更新时桌面会短暂断开，完成后自动重连。</p>
+          <button id="update-geo" type="button" class="button geo-button" data-mutation hidden>单独更新 GeoFiles</button>
+          <p id="update-note" class="small-note">仅下载有变化的组件，保留节点与设置。</p>
+          <time id="update-time" class="small-note" hidden></time>
         </section>
 
         <details class="management-card">

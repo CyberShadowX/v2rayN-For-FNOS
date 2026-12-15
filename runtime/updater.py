@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import errno
+import http.client
 import json
 import os
 from pathlib import Path
@@ -10,8 +11,86 @@ import shutil
 import ssl
 import sys
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
+
+
+class ShortDownload(ValueError):
+    """A remote close without Content-Length can look like a normal EOF."""
+
+
+def _temporary(error):
+    if isinstance(error, urllib.error.HTTPError):
+        return error.code in (408, 500, 502, 503, 504)
+    if isinstance(error, urllib.error.URLError):
+        return _temporary(error.reason)
+    return isinstance(error, (TimeoutError, ConnectionError, ssl.SSLEOFError,
+                              http.client.IncompleteRead, ShortDownload))
+
+
+def retry(operation, *, cancel=None, on_retry=None):
+    """Retry only transient errors and keep the original network path."""
+    for attempt in range(3):
+        if cancel is not None and cancel.is_set():
+            raise RuntimeError('Application is stopping')
+        try:
+            return operation()
+        except Exception as error:
+            if attempt == 2 or not _temporary(error):
+                raise
+            if on_retry:
+                on_retry(attempt + 1)
+            delay = .4 * (attempt + 1)
+            if cancel is not None:
+                cancel.wait(delay)
+            else:
+                time.sleep(delay)
+
+
+def error_text(error):
+    """Never forward a signed redirect, user URL, file path or raw exception."""
+    if isinstance(error, urllib.error.HTTPError):
+        if error.code in (403, 429):
+            return 'GitHub 限制了请求，请稍后再试'
+        return f'下载服务器返回 HTTP {error.code}'
+    if isinstance(error, urllib.error.URLError):
+        return error_text(error.reason)
+    if isinstance(error, ssl.SSLCertVerificationError):
+        return 'TLS 证书校验失败，请检查系统时间和网络'
+    if isinstance(error, ssl.SSLError) or 'TLS/SSL' in str(error):
+        return 'TLS 连接中断，请检查节点后重试'
+    if isinstance(error, TimeoutError):
+        return '下载超时，请检查节点后重试'
+    if isinstance(error, (ShortDownload, http.client.IncompleteRead)):
+        return '下载中断，文件不完整，请重试'
+    if isinstance(error, ValueError):
+        return '版本信息或文件校验未通过'
+    if isinstance(error, OSError) and error.errno == errno.ENOSPC:
+        return '存储空间不足'
+    if isinstance(error, OSError):
+        return '连接或文件读写失败，请检查节点和可用空间'
+    return '操作未完成，请检查应用状态后重试'
+
+
+class _LocalProxy(urllib.request.ProxyHandler):
+    """Route every HTTPS request, including redirects, through the requested port."""
+    def proxy_open(self, req, proxy, protocol):
+        # The default handler consults system proxy exceptions even when the
+        # caller explicitly requested this client. Never silently go direct.
+        req.set_proxy(proxy,'http')
+        return None
+
+
+class _GitHubRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        parsed = urllib.parse.urlsplit(newurl)
+        if parsed.scheme != 'https' or parsed.netloc not in {
+                'api.github.com', 'github.com', 'release-assets.githubusercontent.com',
+                'objects.githubusercontent.com', 'raw.githubusercontent.com'}:
+            raise ValueError('Unexpected release redirect')
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def fetch_json(url: str, proxy_port: int | None = None) -> dict:
@@ -25,50 +104,70 @@ def fetch_json(url: str, proxy_port: int | None = None) -> dict:
 def open_url(url: str, proxy_port: int | None = None):
     if not url.startswith(('https://api.github.com/repos/', 'https://github.com/')):
         raise ValueError('Only official GitHub HTTPS upstream URLs are accepted')
-    # Downloads happen before the desktop is stopped. The local mixed listener is
-    # the preferred path on networks where direct GitHub access is unavailable.
-    proxies = {'http': f'http://127.0.0.1:{proxy_port}', 'https': f'http://127.0.0.1:{proxy_port}'} if proxy_port else {}
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxies), urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+    if proxy_port is not None and (type(proxy_port) is not int or not 1024 <= proxy_port <= 65535):
+        raise ValueError('Invalid mixed port')
+    proxies = {'https': f'127.0.0.1:{proxy_port}'} if proxy_port is not None else {}
+    opener = urllib.request.build_opener(_LocalProxy(proxies), _GitHubRedirect(),
+                                         urllib.request.HTTPSHandler(context=ssl.create_default_context()))
     req = urllib.request.Request(url, headers={'User-Agent': 'fnOS-Native-Proxy-Apps/1.0', 'Accept': 'application/vnd.github+json'})
-    return opener.open(req, timeout=20)
+    return opener.open(req, timeout=9 if url.startswith('https://api.github.com/') else 20)
 
 
-def latest(adapter, proxy_port=None):
+def latest(adapter, proxy_port=None, *, cancel=None, on_retry=None):
     url = f'https://api.github.com/repos/{adapter.REPOSITORY}/releases/latest'
-    try:
-        release = fetch_json(url, proxy_port)
-    except Exception:
-        if not proxy_port:
-            raise
-        release = fetch_json(url)
+    release = retry(lambda: fetch_json(url, proxy_port), cancel=cancel, on_retry=on_retry)
     return adapter.release_asset(release)
 
 
-def download(asset: dict, destination: Path, proxy_port=None, cancel=None):
-    digest = hashlib.sha256()
+def download(asset: dict, destination: Path, proxy_port=None, cancel=None, progress=None):
     expected_size = asset['size']
-    received = 0
-    try:
-        response = open_url(asset['browser_download_url'], proxy_port)
-    except Exception:
-        if not proxy_port:
+    deadline = time.monotonic() + 420
+    def attempt():
+        digest = hashlib.sha256()
+        received = 0
+        created = False
+        try:
+            if time.monotonic() >= deadline:
+                raise TimeoutError()
+            with open_url(asset['browser_download_url'], proxy_port) as response, destination.open('xb') as out:
+                created = True
+                while chunk := response.read(1024 * 1024):
+                    if cancel is not None and cancel.is_set():
+                        raise RuntimeError('Application is stopping')
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError()
+                    received += len(chunk)
+                    if received > expected_size:
+                        raise ValueError('Download exceeds declared release size')
+                    digest.update(chunk)
+                    out.write(chunk)
+                    if progress:
+                        progress(f'{received * 100 // expected_size}%')
+            if received < expected_size:
+                raise ShortDownload('Incomplete release download')
+            if digest.hexdigest() != asset['sha256']:
+                raise ValueError('Official release SHA256 verification failed')
+            destination.chmod(0o600)
+        except BaseException:
+            if created:
+                destination.unlink(missing_ok=True)
             raise
-        response = open_url(asset['browser_download_url'])
-    with response, destination.open('xb') as out:
-        while chunk := response.read(1024 * 1024):
-            if cancel is not None and cancel.is_set():raise RuntimeError('Application is stopping')
-            received += len(chunk)
-            if received > expected_size:
-                raise ValueError('Download exceeds declared release size')
-            digest.update(chunk)
-            out.write(chunk)
-    if received != expected_size or digest.hexdigest() != asset['sha256']:
-        raise ValueError('Official release SHA256/size verification failed')
-    destination.chmod(0o600)
+    retry(attempt, cancel=cancel, on_retry=lambda n: progress(f'重试 {n}/2') if progress else None)
 
 
-def stage(adapter, releases_dir: Path, proxy_port=None, cancel=None,compatibility_dir=None):
-    asset = latest(adapter, proxy_port)
+def stage(adapter, releases_dir: Path, proxy_port=None, cancel=None, compatibility_dir=None,
+          *, current=None, current_core=None, progress=None):
+    from adapters import mihomo
+    report = progress or (lambda _message: None)
+    def metadata(source, label):
+        report(label)
+        return latest(source, proxy_port, cancel=cancel, on_retry=lambda n: report(f'{label} · 重试 {n}/2'))
+    asset = metadata(adapter, '检查客户端版本')
+    helper = metadata(mihomo, '检查网络组件版本')
+    same_gui = current is not None and current['version'] == asset['version']
+    same_helper = current_core is not None and current_core['version'] == helper['version']
+    if same_gui and same_helper:
+        return None
     stage_dir = releases_dir / (asset['version'] + '-' + uuid.uuid4().hex[:10])
     stage_dir.mkdir(mode=0o700)
     archive = stage_dir / asset['name']
@@ -84,14 +183,21 @@ def stage(adapter, releases_dir: Path, proxy_port=None, cancel=None,compatibilit
                         if error.errno not in (errno.ENODATA,errno.ENOTSUP,errno.EOPNOTSUPP):raise
                 os.fchmod(descriptor,0o700)
             finally:os.close(descriptor)
-        download(asset, archive, proxy_port,cancel=cancel)
+        if same_gui:
+            network_core = stage_network_core(stage_dir, proxy_port, cancel, asset=helper, progress=report)
+            stage_dir.chmod(0o755)
+            return {**current, 'network_core': network_core}
+        report('下载客户端')
+        download(asset, archive, proxy_port, cancel=cancel, progress=lambda part: report('下载客户端 · ' + part))
+        report('校验并解压客户端')
         extracted = stage_dir / 'payload'
         adapter.extract(archive, extracted)
         if hasattr(adapter,'prepare_runtime'):
             if compatibility_dir is None:raise ValueError('Missing native compatibility resources')
             adapter.prepare_runtime(extracted,compatibility_dir)
         archive.unlink()
-        network_core=stage_network_core(stage_dir,proxy_port,cancel)
+        network_core = current_core if same_helper else stage_network_core(
+            stage_dir, proxy_port, cancel, asset=helper, progress=report)
         # Root owns release directories; users can execute but cannot replace
         # any binary that the supervisor may subsequently use with privileges.
         for directory, dirs, files in os.walk(extracted):
@@ -108,11 +214,14 @@ def stage(adapter, releases_dir: Path, proxy_port=None, cancel=None,compatibilit
         raise
 
 
-def stage_network_core(stage_dir: Path, proxy_port=None, cancel=None):
+def stage_network_core(stage_dir: Path, proxy_port=None, cancel=None, *, asset=None, progress=None):
     from adapters import mihomo
-    asset=latest(mihomo,proxy_port)
+    report = progress or (lambda _message: None)
+    asset = asset or latest(mihomo,proxy_port,cancel=cancel)
     archive=stage_dir/asset['name']
-    download(asset,archive,proxy_port,cancel=cancel)
+    report('下载网络组件')
+    download(asset,archive,proxy_port,cancel=cancel,progress=lambda part:report('下载网络组件 · ' + part))
+    report('校验网络组件')
     folder=stage_dir/'network-core'
     result=mihomo.extract(archive,folder)
     binary=Path(result['executable'])

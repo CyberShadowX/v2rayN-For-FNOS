@@ -66,8 +66,9 @@ ICON_ROOT = WEB_ROOT.parent / "ui" / "images"
 NOVNC_ROOT = Path("/usr/share/novnc")
 PUBLIC_STATUS = frozenset({"app", "title", "version", "gui_running", "network_active",
                            "network_owner", "updating", "last_update", "message", "network_phase",
+                           "update_stage", "network_version",
                            "network_cleanup_verified", "network_needs_recovery", "network_error"})
-ACTIONS = frozenset({"check_update", "update", "restart", "network_on", "network_off",
+ACTIONS = frozenset({"check_update", "update", "update_geo", "restart", "network_on", "network_off",
                      "rollback", "import"})
 ALLOWED_PEERS = tuple(ipaddress.ip_network(value) for value in (
     "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10",
@@ -433,7 +434,7 @@ class Portal:
     async def action(self, request: web.Request) -> web.Response:
         self.require_mutation(request)
         action = request.match_info["action"]
-        if action not in ACTIONS:
+        if action not in ACTIONS or (action=="update_geo" and self.app_id!="v2rayn"):
             raise web.HTTPNotFound()
         arguments = {}
         if action == "import":
