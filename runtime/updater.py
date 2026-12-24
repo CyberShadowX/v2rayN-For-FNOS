@@ -155,34 +155,49 @@ def download(asset: dict, destination: Path, proxy_port=None, cancel=None, progr
     retry(attempt, cancel=cancel, on_retry=lambda n: progress(f'重试 {n}/2') if progress else None)
 
 
+def protect_staging(stage_dir):
+    # fnOS volumes may carry inherited named-user ACLs. Keep unverified bytes
+    # private and prevent new children from inheriting a writable ACL.
+    if sys.platform=='linux':
+        descriptor=os.open(stage_dir,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        try:
+            for attribute in ('system.posix_acl_default','system.posix_acl_access'):
+                try:os.removexattr(descriptor,attribute)
+                except OSError as error:
+                    if error.errno not in (errno.ENODATA,errno.ENOTSUP,errno.EOPNOTSUPP):raise
+            os.fchmod(descriptor,0o700)
+        finally:os.close(descriptor)
+
+
+def newer(latest, installed):
+    return not installed or tuple(map(int, latest.split('.'))) > tuple(map(int, installed.split('.')))
+
+
 def stage(adapter, releases_dir: Path, proxy_port=None, cancel=None, compatibility_dir=None,
-          *, current=None, current_core=None, progress=None):
+          *, current=None, current_core=None, progress=None, assets=None):
     from adapters import mihomo
     report = progress or (lambda _message: None)
     def metadata(source, label):
         report(label)
         return latest(source, proxy_port, cancel=cancel, on_retry=lambda n: report(f'{label} · 重试 {n}/2'))
-    asset = metadata(adapter, '检查客户端版本')
-    helper = metadata(mihomo, '检查网络组件版本')
+    if assets is None:
+        asset = metadata(adapter, '检查客户端版本')
+        helper = metadata(mihomo, '检查网络组件版本')
+    else:
+        asset, helper = assets
     same_gui = current is not None and current['version'] == asset['version']
     same_helper = current_core is not None and current_core['version'] == helper['version']
+    if assets is not None:
+        # A release may be withdrawn while a newer local version is in use.
+        same_gui = current is not None and not newer(asset['version'], current['version'])
+        same_helper = current_core is not None and not newer(helper['version'], current_core['version'])
     if same_gui and same_helper:
         return None
     stage_dir = releases_dir / (asset['version'] + '-' + uuid.uuid4().hex[:10])
     stage_dir.mkdir(mode=0o700)
     archive = stage_dir / asset['name']
     try:
-        # fnOS data directories may have inheritable named-user ACLs. Keep
-        # unverified downloads inaccessible and prevent those ACLs propagating.
-        if sys.platform=='linux':
-            descriptor=os.open(stage_dir,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
-            try:
-                for attribute in ('system.posix_acl_default','system.posix_acl_access'):
-                    try:os.removexattr(descriptor,attribute)
-                    except OSError as error:
-                        if error.errno not in (errno.ENODATA,errno.ENOTSUP,errno.EOPNOTSUPP):raise
-                os.fchmod(descriptor,0o700)
-            finally:os.close(descriptor)
+        protect_staging(stage_dir)
         if same_gui:
             network_core = stage_network_core(stage_dir, proxy_port, cancel, asset=helper, progress=report)
             stage_dir.chmod(0o755)

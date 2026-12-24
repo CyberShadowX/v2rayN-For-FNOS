@@ -23,6 +23,7 @@ from aiohttp import WSMsgType, web
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from runtime.credentials import (CredentialError, credential_revision, is_open, read_portal_config,
                                  validate_current_password, validate_new_password)
+from runtime.desktop_input import subscription_url
 
 # Users open these apps from phones and several computers; a month avoids constant re-login.
 SESSION_SECONDS = 30 * 24 * 60 * 60
@@ -69,7 +70,7 @@ PUBLIC_STATUS = frozenset({"app", "title", "version", "gui_running", "network_ac
                            "update_stage", "network_version",
                            "network_cleanup_verified", "network_needs_recovery", "network_error"})
 ACTIONS = frozenset({"check_update", "update", "update_geo", "restart", "network_on", "network_off",
-                     "rollback", "import"})
+                     "rollback", "import", "paste"})
 ALLOWED_PEERS = tuple(ipaddress.ip_network(value) for value in (
     "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10",
     "::1/128", "fc00::/7",
@@ -437,23 +438,29 @@ class Portal:
         if action not in ACTIONS or (action=="update_geo" and self.app_id!="v2rayn"):
             raise web.HTTPNotFound()
         arguments = {}
-        if action == "import":
+        if action in ("import", "paste"):
             try:
                 body = await request.json()
                 content, fmt = body.get("content"), body.get("format")
-                if (not isinstance(content, str) or not content.strip()
-                        or len(content.encode("utf-8")) > MAX_IMPORT_BYTES
-                        or not isinstance(fmt, str)
-                        or fmt not in ({"share-links", "vless"} if self.app_id == "v2rayn" else {"clash"})):
-                    raise ValueError("Invalid import")
-                arguments = {"content": content, "format": "share-links" if fmt == "vless" else fmt}
+                if (not isinstance(content, str) or not content or "\0" in content
+                        or len(content.encode("utf-8")) > MAX_IMPORT_BYTES):
+                    raise ValueError
+                arguments = {"content": content}
+                if action == "import":
+                    formats = {"share-links", "vless"} if self.app_id == "v2rayn" else {"clash"}
+                    if fmt == "subscription":
+                        arguments["content"] = subscription_url(content)
+                    elif not isinstance(fmt, str) or fmt not in formats or not content.strip():
+                        raise ValueError
+                    arguments["format"] = "share-links" if fmt == "vless" else fmt
             except (ValueError, AttributeError, UnicodeError):
-                return web.json_response({"error": "请选择导入格式并填写内容，最多 1 MiB"}, status=400)
+                return web.json_response({"error": "请检查文本内容与格式，最多 1 MiB，订阅限一条 HTTP(S) 链接"}, status=400)
         result = await self.supervisor(action, timeout=90 if action == "check_update" else 1200, **arguments)
         # Supervisor replies are fixed metadata, never a config dump or credentials.
         permitted = {"ok", "message", "current", "latest", "available", "version", "updating",
                      "last_update", "network_active", "network_owner", "count", "imported", "format", "job",
                      "network_available", "network_current", "network_latest", "network_phase",
+                     "client_cores", "client_available",
                      "network_cleanup_verified", "network_needs_recovery", "network_error"}
         return web.json_response({key: value for key, value in result.items() if key in permitted})
 

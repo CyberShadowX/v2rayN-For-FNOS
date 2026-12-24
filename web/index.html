@@ -29,55 +29,95 @@
 
   <div id="workspace" class="workspace" hidden>
     <header class="topbar">
-      <div class="brand"><img class="app-mark small" src="/assets/icon-64.png" alt="" width="38" height="38"><div><h1 data-app-title>NAS 原生代理</h1><p>原生桌面客户端</p></div></div>
+      <div class="brand"><img class="app-mark small" src="/assets/icon-64.png" alt="" width="38" height="38"><h1 data-app-title>NAS 原生代理</h1></div>
       <div class="top-status"><span id="version-chip" class="chip">读取版本…</span><span id="network-chip" class="chip">读取网络状态…</span></div>
-      <nav class="top-actions" aria-label="页面操作"><a class="button quiet" href="/help" target="_blank" rel="noopener">使用说明</a><button id="logout" class="button quiet">退出</button></nav>
+      <nav class="top-actions" aria-label="页面操作">
+        <a class="button quiet" href="/help" target="_blank" rel="noopener"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14"/></svg>使用说明</a>
+        <button id="logout" class="button quiet">退出</button>
+      </nav>
     </header>
 
     <main class="layout">
-      <section class="desktop-card" aria-label="客户端图形桌面">
-        <div class="desktop-toolbar"><div><span id="desktop-dot" class="status-dot"></span><span id="desktop-status">正在连接图形桌面</span></div><div class="toolbar-actions"><button id="reconnect" class="button compact">重新连接</button><button id="fullscreen" class="button compact">全屏</button></div></div>
+      <section class="desktop-card" id="desktop-panel" aria-label="客户端图形桌面">
+        <div class="desktop-toolbar">
+          <div><span id="desktop-dot" class="status-dot"></span><span id="desktop-status" role="status">正在连接图形桌面</span></div>
+          <div class="toolbar-actions">
+            <button id="paste-open" class="button compact" type="button" disabled><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="8" y="2" width="8" height="5" rx="2"/><path d="M8 4H5a1 1 0 0 0-1 1v16h16V5a1 1 0 0 0-1-1h-3M8 12h8m-8 4h5"/></svg>粘贴文本</button>
+            <button id="reconnect" class="button compact quiet" title="重新连接" aria-label="重新连接"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M21 11a9 9 0 1 0-2 7M21 4v7h-7"/></svg></button>
+            <button id="fullscreen" class="button compact quiet" title="全屏" aria-label="全屏"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6"/></svg></button>
+          </div>
+        </div>
         <div id="desktop" class="desktop"><div id="desktop-placeholder" class="desktop-placeholder"><div class="spinner"></div><p>正在连接原生客户端…</p><small>桌面准备完成后会自动显示。</small></div></div>
-        <p class="desktop-hint">在上方操作客户端原有图形界面。NAS 网络接管使用右侧开关，客户端内的 TUN 保持关闭。</p>
+        <p class="desktop-hint" id="paste-status" role="status"><span class="keyboard-hint">点输入框，按 <kbd>Ctrl</kbd> + <kbd>V</kbd> 粘贴本机文本。Mac 用 ⌘ + V。</span><span class="touch-hint">先点目标输入框，再用上方「粘贴文本」。</span></p>
+        <dialog id="paste-dialog" aria-labelledby="paste-title">
+          <form id="paste-form">
+            <h2 id="paste-title">粘贴到客户端</h2>
+            <p class="muted">文本将发到 NAS 桌面当前选中的位置。若还没点输入框，请先取消并选中目标。</p>
+            <label for="paste-text">本机文本</label>
+            <textarea id="paste-text" spellcheck="false" autocomplete="off" rows="5" placeholder="在这里粘贴，手机可长按输入框" autofocus></textarea>
+            <p class="form-error" role="alert" id="paste-error"></p>
+            <div class="button-pair"><button class="button" type="button" id="paste-cancel">取消</button><button class="button primary" type="submit" id="paste-send">发送并粘贴</button></div>
+          </form>
+        </dialog>
       </section>
 
       <aside class="management" aria-label="应用管理">
-        <section class="management-card">
-          <div class="section-label"><h2>NAS 网络</h2><span id="network-state" class="state-label" role="status" aria-live="polite">正在读取…</span></div>
-          <p class="muted">按已配置规则接管本机和 Docker 的外网访问；同一时间仅由一个客户端接管。</p>
+        <section class="management-card network-section">
           <div class="network-control">
-            <div><span id="network-control-label" class="control-label">网络接管</span><p id="network-control-hint" class="control-hint">正在确认实际状态</p></div>
+            <div>
+              <div class="section-label"><h2 id="network-control-label"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="8" y="2" width="8" height="6" rx="1"/><path d="M12 8v4H5v4m7-4h7v4"/><rect x="2" y="16" width="6" height="5" rx="1"/><rect x="16" y="16" width="6" height="5" rx="1"/></svg>网络接管</h2><span id="network-state" class="state-label" role="status" aria-live="polite">正在读取…</span></div>
+              <p id="network-control-hint" class="control-hint">正在确认实际状态</p>
+            </div>
             <button id="network-toggle" class="network-switch is-unknown" type="button" role="switch" aria-checked="false" aria-label="网络接管，状态待确认" aria-describedby="network-control-hint network-note" aria-busy="false" data-mutation disabled><span class="switch-track" aria-hidden="true"><span class="switch-thumb"><span class="switch-progress"></span></span></span></button>
+          </div>
+          <div class="settings">
+            <div class="section-label"><h3>客户端推荐设置</h3><a href="/help#modes" target="_blank" rel="noopener">按场景查看</a></div>
+            <dl>
+              <div><dt>内置 TUN <button type="button" class="explain" data-tip="tun" aria-label="了解内置 TUN">?</button></dt><dd>关闭</dd></div>
+              <div><dt>系统代理 <button type="button" class="explain" data-tip="proxy" aria-label="了解系统代理">?</button></dt><dd id="proxy-advice"></dd></div>
+              <div><dt>路由模式 <button type="button" class="explain" data-tip="routing" aria-label="了解路由模式">?</button></dt><dd id="routing-advice"></dd></div>
+            </dl>
           </div>
           <p id="network-note" class="small-note">局域网和远程管理连接按系统保护规则直连。</p>
           <button id="cancel-recovery" class="button compact status-refresh" type="button" hidden>取消自动恢复</button>
           <button id="status-refresh" class="button compact status-refresh" type="button">重新确认状态</button>
         </section>
 
+        <details class="management-card" id="imports" open>
+          <summary><h2><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 2v13m-5-5 5 5 5-5M4 15v5h16v-5"/></svg>导入订阅与节点</h2><span class="fold-mark" aria-hidden="true"></span></summary>
+          <form id="import-form" class="details-body" autocomplete="off">
+            <label class="sr-only" for="import-format">内容格式</label>
+            <select id="import-format" aria-describedby="import-format-note"><option value="">正在读取客户端…</option></select>
+            <div id="subscription-field">
+              <label for="subscription-url" class="sr-only">机场订阅链接</label>
+              <input id="subscription-url" type="password" inputmode="url" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="粘贴机场订阅链接" aria-describedby="import-format-note">
+              <button class="button quiet compact" id="show-url" type="button" aria-pressed="false">显示</button>
+            </div>
+            <label for="import-content" class="sr-only">节点链接或配置内容</label>
+            <textarea id="import-content" rows="5" spellcheck="false" autocomplete="off" aria-describedby="import-format-note" hidden></textarea>
+            <p id="import-format-note" class="small-note"></p>
+            <p id="import-error" class="form-error" role="alert"></p>
+            <button id="import-submit" class="button primary full" data-mutation type="submit">添加订阅</button>
+            <p id="import-result" role="status" class="small-note"></p>
+          </form>
+        </details>
+
         <section class="management-card">
-          <div class="section-label"><h2>上游更新</h2><span id="update-state" class="state-label" role="status" aria-live="polite">未检查</span></div>
+          <div class="section-label"><h2><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 10a9 9 0 0 1 16-4l2 3m0-6v6h-6m6 5a9 9 0 0 1-16 4l-2-3m0 6v-6h6"/></svg>上游更新</h2><span id="update-state" class="state-label" role="status" aria-live="polite">未检查</span></div>
           <p class="muted" id="update-versions">检查客户端与独立网络组件的官方稳定版。</p>
+          <p id="update-scope" class="small-note" hidden>一键更新包含客户端、Xray、Mihomo、sing-box、NAS 接管组件和 GeoFiles。</p>
           <div class="button-pair"><button id="check-update" class="button" data-mutation>检查更新</button><button id="update" class="button primary" data-mutation>一键更新</button></div>
           <button id="update-geo" type="button" class="button geo-button" data-mutation hidden>单独更新 GeoFiles</button>
           <p id="update-note" class="small-note">仅下载有变化的组件，保留节点与设置。</p>
+          <details id="update-details" hidden>
+            <summary>查看 6 项明细<span class="fold-mark" aria-hidden="true"></span></summary>
+            <dl id="update-items"></dl>
+          </details>
           <time id="update-time" class="small-note" hidden></time>
         </section>
 
-        <details class="management-card">
-          <summary><h2>导入节点与配置</h2><span class="fold-mark" aria-hidden="true">＋</span></summary>
-          <form id="import-form" class="details-body">
-            <label for="import-format">内容格式</label>
-            <select id="import-format" aria-describedby="import-format-note"><option value="">正在读取客户端…</option></select>
-            <p id="import-format-note" class="small-note">读取客户端后显示可用的导入格式。</p>
-            <label for="import-content">配置内容</label>
-            <textarea id="import-content" rows="6" placeholder="在此粘贴节点链接或 YAML 配置" spellcheck="false" autocomplete="off" maxlength="1048576"></textarea>
-            <p class="small-note">内容仅提交给本机应用，不发送到在线转换服务。</p>
-            <p id="import-error" class="form-error" role="alert"></p>
-            <button id="import-submit" class="button primary full" data-mutation type="submit">发送至客户端</button>
-          </form>
-        </details>
         <details id="access-settings" class="management-card">
-          <summary><h2>访问与安全</h2><span class="fold-mark" aria-hidden="true">＋</span></summary>
+          <summary><h2><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m12 2 8 3v6q0 6-8 11-8-5-8-11V5zM9 12l2 2 4-5"/></svg>访问与安全</h2><span class="fold-mark" aria-hidden="true"></span></summary>
           <form id="password-form" class="details-body">
             <p id="access-note" class="muted">正在读取访问方式…</p>
             <div id="current-password-field">
@@ -97,13 +137,14 @@
         </details>
 
         <details class="management-card">
-          <summary><h2>恢复与维护</h2><span class="fold-mark" aria-hidden="true">＋</span></summary>
+          <summary><h2><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 10a9 9 0 1 1 2 8M3 4v6h6m3-3v6l3 2"/></svg>恢复与维护</h2><span class="fold-mark" aria-hidden="true"></span></summary>
           <div class="details-body"><p class="muted">桌面没有响应时可重启；更新后出现问题时可切回保留的上一版本。</p><div class="button-pair"><button id="restart" class="button" data-mutation>重启客户端</button><button id="rollback" class="button" data-mutation>回滚版本</button></div><dl class="status-list"><div><dt>客户端</dt><dd id="gui-state">—</dd></div><div><dt>最近更新</dt><dd id="last-update">—</dd></div></dl></div>
         </details>
         <p id="supervisor-message" class="supervisor-message" role="status"></p>
       </aside>
     </main>
   </div>
+  <div id="setting-tip" class="setting-tip" role="tooltip" hidden></div>
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 </body>
 </html>

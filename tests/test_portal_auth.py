@@ -76,6 +76,20 @@ class PortalAuthTests(unittest.IsolatedAsyncioTestCase):
         headers={"Cookie":portal.cookie_name+"="+cookie,"X-CSRF-Token":data["csrf"],"Origin":origin}
         return response,data,headers,cookie
 
+    async def test_update_exposes_desktop_versions_without_accepting_a_source_or_force_flag(self):
+        _,_,headers,_=await self.login()
+        cores={key:{"current":"1.0.0","latest":"1.0.1","available":True}
+               for key in ("xray","mihomo","sing_box")}
+        self.portal.supervisor=AsyncMock(return_value={"ok":True,"client_available":False,
+                                                        "client_cores":cores,"archive":"private"})
+        for action,timeout in (("check_update",90),("update",1200)):
+            with self.subTest(action=action):
+                response=await self.client.post("/api/"+action,headers=headers,
+                    json={"url":"https://example.invalid/other","force":True,"client_cores":{}})
+                self.assertEqual(response.status,200)
+                self.assertEqual(await response.json(),{"ok":True,"client_available":False,"client_cores":cores})
+                self.portal.supervisor.assert_awaited_with(action,timeout=timeout)
+
     def password_body(self,**changes):
         return {"current_password":OLD,"new_password":NEW,"confirm_password":NEW,**changes}
 
@@ -443,7 +457,38 @@ class PortalAuthTests(unittest.IsolatedAsyncioTestCase):
         stale=await self.client.get("/api/status",headers={"Cookie":self.portal.cookie_name+"="+first_cookie})
         self.assertEqual(stale.status,401)
 
-    async def test_v2rayn_import_accepts_generic_and_legacy_share_name_only(self):
+    async def test_paste_is_authenticated_csrf_protected_and_preserves_whitespace(self):
+        _,_,headers,_=await self.login()
+        value = {"content":"  合成文本\n\t ", "format":"subscription", "command":"ignored"}
+        for untrusted in ({}, {**headers, "X-CSRF-Token":"bad"}, {**headers, "Origin":"https://elsewhere.invalid"}):
+            response = await self.client.post("/api/paste",json=value,headers=untrusted)
+            self.assertIn(response.status,(401,403))
+        for bad in ("", "bad\0", "字"*350000, None):
+            response = await self.client.post("/api/paste", json={"content":bad}, headers=headers)
+            self.assertEqual(response.status,400)
+        self.assertFalse(self.calls)
+        response = await self.client.post("/api/paste",json=value,headers=headers)
+        self.assertEqual(response.status,200)
+        self.assertEqual(self.calls[-1][0],"paste")
+        self.assertEqual(self.calls[-1][1]["content"],value["content"])
+        self.assertEqual(set(self.calls[-1][1]),{"timeout","content"})
+        self.assertNotIn("合成文本",await response.text())
+
+    async def test_subscription_rejects_multiple_or_invalid_urls_before_dispatch(self):
+        _,_,headers,_=await self.login()
+        for value in ("https://a.invalid\nhttps://b.invalid", "file:///example", "https://bad:port",
+                      "http://bad host", "http://", "https://example.invalid/"+("x"*4096)):
+            response=await self.client.post("/api/import",json={"format":"subscription","content":value},headers=headers)
+            self.assertEqual(response.status,400)
+            self.assertNotIn("invalid",await response.text())
+        self.assertFalse(self.calls)
+        url="https://example.invalid/path?a=1&b=%2B"
+        response=await self.client.post("/api/import",json={"format":"subscription","content":url},headers=headers)
+        self.assertEqual(response.status,200)
+        self.assertEqual(self.calls[-1][1]["content"],url)
+        self.assertNotIn(url,await response.text())
+
+    async def test_v2rayn_import_accepts_generic_and_legacy_share_name(self):
         _,_,headers,_=await self.login()
         for fmt in ("share-links","vless"):
             response=await self.client.post("/api/import",json={"format":fmt,"content":"vmess://disposable-fixture"},headers=headers)
@@ -451,7 +496,7 @@ class PortalAuthTests(unittest.IsolatedAsyncioTestCase):
         response=await self.client.post("/api/import",json={"format":"clash","content":"proxies: []"},headers=headers)
         self.assertEqual(response.status,400)
 
-    async def test_clash_import_only_exposes_yaml_capability(self):
+    async def test_clash_import_supports_yaml_and_subscription_but_not_node_links(self):
         other_ui=self.root/"clash-ui";other_ui.mkdir(mode=0o700);write_config(other_ui,auth_config(app="clash"))
         other_app=P.create_app(other_ui,"Clash Verge Rev",5912);other=other_app["portal"];other.supervisor=AsyncMock(return_value={"ok":True})
         client=TestClient(TestServer(other_app));await client.start_server();self.addAsyncCleanup(client.close)
@@ -460,6 +505,12 @@ class PortalAuthTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status,400);other.supervisor.assert_not_awaited()
         response=await client.post("/api/import",json={"format":"clash","content":"proxies: []"},headers=headers)
         self.assertEqual(response.status,200)
+        response=await client.post("/api/import",json={"format":"subscription","content":"https://example.invalid/"},headers=headers)
+        self.assertEqual(response.status,200)
+        self.assertEqual(other.supervisor.await_args.kwargs["format"],"subscription")
+        response=await client.post("/api/paste",json={"content":"示例"},headers=headers)
+        self.assertEqual(response.status,200)
+        self.assertEqual(other.supervisor.await_args.args,("paste",))
         other.supervisor.reset_mock()
         denied=await client.post('/api/update_geo',headers=headers)
         self.assertEqual(denied.status,404)

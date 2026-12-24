@@ -205,6 +205,48 @@ class UserActionTests(unittest.TestCase):
                 self.s.import_nodes({'format':fmt,'content':content})
         self.s.as_user.assert_not_called()
 
+    def test_desktop_input_uses_user_stdin_and_never_echoes_content(self):
+        self.s.as_user=Mock()
+        for app in ('v2rayn','clash'):
+            self.s.app=app
+            for action in ('paste','import'):
+                content = 'https://example.invalid/path?fixture=%2F+&a=2' if action=='import' else ' 带空格\n'
+                result = self.s.action({'action':action,'format':'subscription','content':content})
+                call = self.s.as_user.call_args
+                self.assertEqual(call.args[0][-1], 'paste' if action=='paste' else
+                                 'v2rayn-import' if app=='v2rayn' else 'clash-subscription')
+                self.assertEqual(call.kwargs['input'],content.encode())
+                self.assertNotIn(content,str(call.args))
+                self.assertNotIn(content,str(result))
+                self.assertEqual(self.s.message,'')
+        self.s.as_user.side_effect = OSError('sensitive-marker')
+        with self.assertRaises(ValueError) as caught:
+            self.s.action({'action':'import','format':'subscription','content':'https://example.invalid/sensitive-marker'})
+        self.assertNotIn('sensitive-marker',str(caught.exception))
+
+    def test_invalid_input_and_update_in_progress_never_touch_desktop(self):
+        self.s.as_user=Mock()
+        for app in ('v2rayn','clash'):
+            self.s.app=app
+            for content in ('',None,'bad\0','字'*350000):
+                with self.assertRaises(ValueError):
+                    self.s.action({'action':'paste','content':content})
+            with self.assertRaises(ValueError):
+                self.s.action({'action':'import','format':'subscription','content':'vmess://fixture'})
+        self.s.updating=True
+        with self.assertRaises(ValueError):
+            self.s.action({'action':'paste','content':'no'})
+        self.s.as_user.assert_not_called()
+
+    def test_paste_never_queues_across_desktop_restart(self):
+        self.s.as_user=Mock()
+        self.s.lock=threading.Lock()
+        with self.s.lock:
+            for action in ('paste','import'):
+                with self.assertRaisesRegex(ValueError,'确认窗口'):
+                    self.s.action({'action':action,'format':'subscription','content':'https://example.invalid'})
+        self.s.as_user.assert_not_called()
+
     def test_invalid_yaml_error_never_echoes_node_content(self):
         self.s.app='clash';self.s.transaction=Mock()
         secret='unit-test-configuration-marker'

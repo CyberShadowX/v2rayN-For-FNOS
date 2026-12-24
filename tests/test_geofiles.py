@@ -112,6 +112,37 @@ class GeoTests(unittest.TestCase):
         self.assertEqual(old.read_bytes(),b'old')
         self.assertEqual([p for p in self.root.joinpath('bin').rglob('*') if p.is_file()],[old])
 
+    def test_prepared_rules_only_apply_inside_the_later_desktop_switch(self):
+        stage=self.root/'scratch';stage.mkdir()
+        expected=geo.plan(self.root)
+        total,count=geo.refresh(self.root,body,lambda _:None,prepare=stage)
+        self.assertEqual((total,count),(len(expected),len(expected)))
+        self.assertFalse(any(geo.destination(self.root,n).exists() for n in expected))
+        geo.publish_prepared(self.root,stage,count)
+        for n in expected:
+            self.assertEqual(geo.destination(self.root,n).read_bytes(),body(n))
+        self.assertEqual(geo.refresh(self.root,body,lambda _:None),(total,0))
+
+    def test_prepared_batch_rechecks_native_changes_and_invalid_data_before_publication(self):
+        stage=self.root/'scratch';stage.mkdir()
+        _,count=geo.refresh(self.root,body,lambda _:None,prepare=stage)
+        existing=geo.destination(self.root,'geosite.dat')
+        existing.write_bytes(b'left-side-update')
+        with self.assertRaisesRegex(geo.GeoError,'conflict'):
+            geo.publish_prepared(self.root,stage,count)
+        self.assertEqual(existing.read_bytes(),b'left-side-update')
+        existing.unlink()
+        (stage/'geosite.dat').write_bytes(b'truncated')
+        with self.assertRaisesRegex(geo.GeoError,'invalid'):
+            geo.publish_prepared(self.root,stage,count)
+        self.assertFalse(any(f.is_file() for f in (self.root/'bin').rglob('*')))
+        manifest=stage/'ready.json'
+        data=json.loads(manifest.read_text(encoding='utf-8'))
+        data['changed'][0]='../escape'
+        manifest.write_text(json.dumps(data),encoding='utf-8')
+        with self.assertRaisesRegex(geo.GeoError,'conflict'):
+            geo.publish_prepared(self.root,stage,count)
+
     def test_redirect_allowlist_and_tls_tunnel_do_not_allow_direct_or_custom_hosts(self):
         for url in ('http://github.com/x','https://github.com.evil.invalid/x',
                     'https://127.0.0.1/x','https://github.com:444/x','https://user@github.com/x'):

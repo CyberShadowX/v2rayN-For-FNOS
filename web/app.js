@@ -19,6 +19,11 @@ let pollTimer = null
 let toastTimer = null
 let checkResult = null
 let fastPoll = null
+let pasteFallback = null
+let tipButton = null
+let tipTimer = null
+const isV2 = () => identity?.app === 'v2rayn'
+const pasteModifiers = new Set()
 
 function setIdentity(value) {
   if (!['v2rayn', 'clash'].includes(value?.app)) return
@@ -27,15 +32,71 @@ function setIdentity(value) {
   document.querySelectorAll('[data-app-title]').forEach((node) => { node.textContent = identity.title })
   const v2rayn = identity.app === 'v2rayn'
   $('update-geo').hidden = !v2rayn
-  const option = document.createElement('option')
-  option.value = v2rayn ? 'share-links' : 'clash'
-  option.textContent = v2rayn ? '节点分享链接（每行一条）' : 'Clash / Mihomo YAML'
-  $('import-format').replaceChildren(option)
-  $('import-format-note').textContent = v2rayn
-    ? '支持 VMess、VLESS、Trojan、Shadowsocks 等客户端可识别的分享链接；具体以原版客户端为准。'
-    : '导入含 proxies 列表的 Clash / Mihomo 配置，可包含内核支持的多种节点协议。'
-  $('import-content').placeholder = v2rayn ? '在此粘贴节点分享链接，每行一条' : '在此粘贴 Clash / Mihomo YAML 配置'
-  $('import-submit').textContent = v2rayn ? '发送至客户端' : '导入并应用'
+  $('update-scope').hidden = !v2rayn
+  $('proxy-advice').textContent = v2rayn ? '不改变系统代理' : '关闭'
+  $('routing-advice').textContent = v2rayn ? 'V4 绕过大陆' : '规则模式（Rule）'
+  $('import-format').replaceChildren(new Option('机场订阅链接', 'subscription'),
+    v2rayn ? new Option('节点分享链接（每行一条）', 'share-links') : new Option('Clash / Mihomo YAML', 'clash'))
+  renderImport()
+}
+
+function maskUrl(masked = true) {
+  $('subscription-url').type = masked ? 'password' : 'text'
+  $('show-url').textContent = masked ? '显示' : '隐藏'
+  $('show-url').setAttribute('aria-pressed', String(!masked))
+}
+
+function renderImport() {
+  const subscription = $('import-format').value === 'subscription'
+  $('subscription-field').hidden = !subscription
+  $('import-content').hidden = subscription
+  maskUrl()
+  $('import-result').textContent = $('import-error').textContent = ''
+  $('import-format-note').textContent = subscription
+    ? (isV2() ? '先关闭弹窗，点一下节点列表，避开搜索框。添加后到「订阅分组」更新订阅。'
+      : '请用 Clash 格式的订阅链接。添加后到「订阅」选择配置，再到「代理」选节点。')
+    : (isV2() ? '支持 VMess、VLESS、Trojan、Shadowsocks 等。请在原版窗口确认导入结果。'
+      : '需包含 proxies 列表。应用配置会重启客户端，请先保存正在编辑的内容。')
+  $('import-content').placeholder = isV2() ? '粘贴节点分享链接，每行一条' : '粘贴 Clash / Mihomo YAML 配置'
+  $('import-submit').textContent = subscription ? '添加订阅' : isV2() ? '发送至客户端' : '导入并应用'
+}
+
+function hideTip() {
+  clearTimeout(tipTimer)
+  tipButton?.removeAttribute('aria-describedby')
+  tipButton = null
+  $('setting-tip').hidden = true
+}
+
+function showTip(button) {
+  hideTip()
+  const tips = {
+    tun: '打开上方开关后，飞牛封装会用独立 TUN 接管 NAS 和 Docker。客户端内置 TUN 保持关闭，避免两套虚拟网卡争用路由。',
+    proxy: isV2() ? '选「不改变系统代理」。如果曾选过自动配置，先清除系统代理再切回来。这里不会改变你电脑的代理。'
+      : '关闭 Clash 系统代理。它只影响读取桌面代理的程序，NAS 服务和容器由上方开关统一接管。',
+    routing: isV2() ? '日常选 V4 绕过大陆，按规则分流。临时让进入客户端的流量都走节点时选全局代理。V4 是规则版本。'
+      : '日常用规则模式，分流取决于订阅的 rules。全局模式要给 GLOBAL 选节点。直连模式会绕过节点。'
+  }
+  tipButton = button
+  const tip = $('setting-tip')
+  tip.textContent = tips[button.dataset.tip]
+  tip.hidden = false
+  button.setAttribute('aria-describedby', tip.id)
+  positionTip()
+}
+
+function positionTip() {
+  if (!tipButton) return
+  const tip = $('setting-tip')
+  const rect = tipButton.getBoundingClientRect()
+  const bounds = tipButton.closest('.management').getBoundingClientRect()
+  if (rect.bottom < Math.max(bounds.top, 0) || rect.top > Math.min(bounds.bottom, innerHeight)) return hideTip()
+  const beside = rect.left > tip.offsetWidth + 24
+  const x = beside ? rect.left - tip.offsetWidth - 8 : rect.left - 16
+  const y = beside ? rect.top + (rect.height - tip.offsetHeight) / 2
+    : rect.top > tip.offsetHeight + 16 ? rect.top - tip.offsetHeight - 6 : rect.bottom + 6
+  tip.style.left = Math.max(10, Math.min(document.documentElement.clientWidth - tip.offsetWidth - 12, x)) + 'px'
+  tip.style.top = Math.max(8, Math.min(innerHeight - tip.offsetHeight - 8, y)) + 'px'
 }
 
 function toast(message, error = false) {
@@ -79,6 +140,9 @@ async function api(path, { method = 'GET', body, allowUnauthorized = false, time
 }
 
 function showLogin(notice = '') {
+  hideTip()
+  resetPaste()
+  if (document.fullscreenElement) document.exitFullscreen().catch(() => {})
   session = null
   status = {}
   statusFresh = false
@@ -95,6 +159,9 @@ function showLogin(notice = '') {
   $('login').hidden = false
   $('password').value = ''
   $('import-content').value = ''
+  $('subscription-url').value = ''
+  maskUrl()
+  $('import-error').textContent = $('import-result').textContent = ''
   $('password-form').reset()
   $('password-error').textContent = ''
   $('login-error').textContent = ''
@@ -183,7 +250,7 @@ function networkView() {
       note: '请重新读取实际状态后再操作。', blocked: true, pending: false }
   }
   return { kind: lastChecked ? 'on' : 'off', label: lastChecked ? '已启用' : '未启用',
-    hint: lastChecked ? '本应用正在接管 NAS 与 Docker' : '点击右侧开关启用接管', checked: lastChecked,
+    hint: lastChecked ? '正在接管 NAS 本机与 Docker' : '选好节点后开启，接管 NAS 和 Docker', checked: lastChecked,
     note: status.network_error?.includes('Desktop SOCKS service disconnected')
       ? '桌面代理服务已断开，当前直连。请确认节点可用后重新开启。'
       : status.network_error || '局域网和远程管理连接按系统保护规则直连。', blocked: false, pending: false }
@@ -204,6 +271,9 @@ function updateControls() {
   for (const input of $('password-form').querySelectorAll('input')) input.disabled = busyAction === 'password'
   $('import-format').disabled = busyAction === 'import' || !identity
   $('import-content').disabled = busyAction === 'import'
+  $('subscription-url').disabled = busyAction === 'import'
+  $('show-url').disabled = busyAction === 'import'
+  $('paste-open').disabled = $('paste-send').disabled = locked || !session || !$('desktop-placeholder').hidden
 }
 
 function formatTime(value) {
@@ -216,7 +286,50 @@ function formatTime(value) {
   return Number.isNaN(date.valueOf()) ? String(value).slice(0, 70) : date.toLocaleString('zh-CN', { hour12: false })
 }
 
+function componentSummary(data, checking) {
+  const items = []
+  let changes = 0
+  function program(label, current, next, available) {
+    if (available) changes++
+    const text = available ? (current || '未安装') + ' → ' + next : current || '未安装'
+    items.push([label, text, available ? (checking ? 'pending' : 'changed') : ''])
+  }
+  const client = checking ? data.current : data.previous_version
+  const nextClient = checking ? data.latest : data.version
+  program('v2rayN', client, nextClient, checking ? data.client_available : nextClient !== client)
+  for (const [key, label] of [['xray', 'Xray'], ['mihomo', '客户端 Mihomo'], ['sing_box', 'sing-box']]) {
+    const row = data.client_cores[key]
+    program(label, row.current, row.latest, row.available)
+  }
+  const helper = checking ? data.network_current : data.previous_network_version
+  const nextHelper = checking ? data.network_latest : data.network_version
+  program('NAS 接管组件', helper, nextHelper, checking ? data.network_available : helper !== nextHelper)
+  if (checking) {
+    items.push(['GeoFiles', '一键更新时核对', ''])
+    return { label: changes ? changes + ' 项可更新' : '程序已是最新', items,
+      note: '已核对 5 项程序。点击“一键更新”时再下载并校验 GeoFiles。' }
+  }
+  const geo = data.geo
+  if (geo.error) {
+    items.push(['GeoFiles', geo.skipped ? '自定义源，已跳过' : '失败，保留原文件', 'pending'])
+    const failed = data.result === 'failed'
+    return { label: geo.skipped ? '规则已跳过' : failed ? 'GeoFiles 更新失败' : '部分完成', kind: failed ? 'error' : 'warn', items,
+      note: (changes ? '已更新 ' + changes + ' 项程序。' : '程序已检查。') +
+        (geo.skipped ? '' : '已保留原规则。') + geo.error }
+  }
+  items.push(['GeoFiles', geo.total + '/' + geo.total + ' · 更新 ' + geo.changed + ' 个', geo.changed ? 'changed' : ''])
+  const restart = data.result === 'updated' ? '已重载客户端。' : '桌面未重启。'
+  return { label: data.result === 'current' ? '已是最新' : '更新成功', items,
+    note: data.result === 'current' ? '6 项均无变化，GeoFiles 已校验 ' + geo.total + '/' + geo.total + '。无需重启。'
+      : (changes ? '已更新 ' + changes + ' 项程序。' : '') + 'GeoFiles 已校验 ' + geo.total + '/' + geo.total +
+        (geo.changed ? '，更新 ' + geo.changed + ' 个文件。' : '，无变化。') + restart }
+}
+
 function updateSummary(last) {
+  if (last.client_cores && last.geo && (last.success || last.result === 'partial' ||
+      (last.result === 'failed' && last.stage === 'GeoFiles' && last.geo.error))) {
+    return componentSummary(last, false)
+  }
   const geo = last.kind === 'geo' ? 'GeoFiles ' : ''
   if (last.success !== true) {
     const label = { rolled_back: '更新失败，已回滚', recovery_failed: '恢复未完成', interrupted: '更新中断' }[last.result] || geo + '更新失败'
@@ -247,12 +360,15 @@ function renderUpdate() {
   const versions = [status.version && '客户端 ' + status.version, status.network_version && '网络组件 ' + status.network_version]
   $('update-versions').textContent = versions.filter(Boolean).join(' · ') || '检查客户端和网络组件的官方稳定版。'
   let summary = { label: '未检查', note: session?.app === 'v2rayn'
-    ? '一键更新只下载有变化的组件。规则文件可单独更新，无需重启桌面。'
+    ? '先下载并校验，按需重载一次。节点和设置会保留。'
     : '仅下载有变化的组件，保留节点与设置。' }
   let showTime = false
   if (!statusFresh) summary = { label: '状态待确认', kind: 'warn', note: '正在读取实际更新结果。' }
   else if (status.updating) summary = { label: '正在更新…', kind: 'warn', note: status.update_stage || '正在检查版本，请稍候。' }
   else if (busyAction === 'check_update') summary = { label: '正在检查…', note: '正在读取官方稳定版信息。' }
+  else if (['update','update_geo'].includes(busyAction) && !checkResult) {
+    summary = { label: '正在更新…', kind: 'warn', note: '正在提交更新请求。' }
+  }
   else if (checkResult) summary = checkResult
   else if (last && typeof last === 'object') {
     summary = updateSummary(last)
@@ -262,6 +378,21 @@ function renderUpdate() {
   $('update-state').className = 'state-label ' + (summary.kind || (showTime ? 'active' : ''))
   $('update-note').textContent = summary.note
   $('update-note').classList.toggle('error', summary.kind === 'error')
+  $('update-details').hidden = !summary.items
+  const rows = $('update-items')
+  if (rows.dataset.content !== JSON.stringify(summary.items || [])) {
+    rows.dataset.content = JSON.stringify(summary.items || [])
+    rows.replaceChildren(...(summary.items || []).map(([name, text, style]) => {
+      const row = document.createElement('div')
+      const title = document.createElement('dt')
+      const value = document.createElement('dd')
+      title.textContent = name
+      value.textContent = text
+      value.className = style
+      row.append(title, value)
+      return row
+    }))
+  }
   $('update-time').hidden = !showTime
   $('update-time').textContent = showTime ? '最近操作 · ' + formatTime(last.finished_at) : ''
 }
@@ -323,6 +454,8 @@ async function refreshStatus() {
 function desktopState(message, kind = 'waiting') {
   $('desktop-status').textContent = message
   $('desktop-dot').className = `status-dot${kind === 'active' ? ' active' : kind === 'error' ? ' error' : ''}`
+  if (kind !== 'active') resetPaste()
+  updateControls()
 }
 
 async function connectDesktop() {
@@ -391,10 +524,15 @@ async function runAction(action, body, success) {
     }
     if (action === 'check_update') {
       const coreOnly = result.network_available && result.current === result.latest
-      checkResult = { label: coreOnly ? '网络组件可更新' : result.available ? `可更新至 ${result.latest}` : '已是最新稳定版',
+      checkResult = result.client_cores ? componentSummary(result, true)
+        : { label: coreOnly ? '网络组件可更新' : result.available ? `可更新至 ${result.latest}` : '已是最新稳定版',
         note: coreOnly ? `网络组件 ${result.network_current} → ${result.network_latest}。一键更新只切换网络组件，桌面保持连接。`
           : result.available ? '切换客户端时桌面和外网会短暂中断，完成后自动恢复。' : '客户端与网络组件均无需更新。' }
-    } else if (action === 'import') { $('import-content').value = '' }
+    } else if (action === 'import') {
+      $('import-content').value = $('subscription-url').value = ''
+      maskUrl()
+      $('import-result').textContent = result.message || success
+    }
     toast(result.message || (result.updating ? '已开始更新' : success) || '操作已返回')
     await refreshStatus().catch((error) => { if (!error.authExpired) toast('操作已返回，但当前状态暂未确认，请重新读取。', true) })
     if (session && ['restart', 'rollback'].includes(action) && $('desktop-placeholder').hidden === false) {
@@ -408,6 +546,7 @@ async function runAction(action, body, success) {
       checkResult = { label: action === 'check_update' ? '检查失败' : '请求未确认', kind: 'error', note: error.message }
     }
     if (networkAction) { statusFresh = false; renderStatus() }
+    if (action === 'import') $('import-error').textContent = error.message
     toast(error.message, true)
     await refreshStatus().catch(() => {})
   } finally {
@@ -436,7 +575,115 @@ $('logout').addEventListener('click', async () => {
 $('reconnect').addEventListener('click', () => { reconnectCount = 0; connectDesktop() })
 $('fullscreen').addEventListener('click', () => {
   if (document.fullscreenElement) document.exitFullscreen().catch(() => {})
-  else $('desktop').requestFullscreen().catch(() => toast('当前浏览器不支持全屏显示', true))
+  else if ($('desktop-panel').requestFullscreen) $('desktop-panel').requestFullscreen().catch(() => toast('当前浏览器不支持全屏显示', true))
+  else toast('当前浏览器不支持全屏显示', true)
+})
+document.addEventListener('fullscreenchange', () => {
+  $('fullscreen').title = document.fullscreenElement ? '退出全屏' : '全屏'
+  $('fullscreen').setAttribute('aria-label', $('fullscreen').title)
+})
+for (const button of document.querySelectorAll('.explain')) {
+  button.addEventListener('mouseenter', () => { if (matchMedia('(hover:hover)').matches) showTip(button) })
+  for (const event of ['focus', 'click']) button.addEventListener(event, () => showTip(button))
+  button.addEventListener('mouseleave', () => { tipTimer = setTimeout(hideTip, 180) })
+  button.addEventListener('blur', hideTip)
+}
+$('setting-tip').addEventListener('mouseenter', () => clearTimeout(tipTimer))
+$('setting-tip').addEventListener('mouseleave', hideTip)
+document.addEventListener('pointerdown', (event) => { if (!event.target.closest('.explain, .setting-tip')) hideTip() })
+document.addEventListener('keydown', (event) => { if (event.key === 'Escape' && tipButton) hideTip() })
+window.addEventListener('resize', positionTip)
+document.addEventListener('scroll', positionTip, true)
+
+const pasteHint = [...$('paste-status').childNodes]
+let pasteNotice
+function reportPaste(message, error = false) {
+  clearTimeout(pasteNotice)
+  $('paste-status').textContent = message
+  $('paste-status').classList.toggle('error', error)
+  pasteNotice = setTimeout(() => {
+    $('paste-status').replaceChildren(...pasteHint)
+    $('paste-status').classList.remove('error')
+  }, error ? 9000 : 4000)
+}
+
+function resetPaste() {
+  clearTimeout(pasteFallback)
+  pasteModifiers.clear()
+  $('paste-dialog').close()
+  $('paste-text').value = $('paste-error').textContent = ''
+}
+
+function openPaste() {
+  if (!$('paste-open').disabled && !$('paste-dialog').open) {
+    $('paste-dialog').showModal()
+    $('paste-text').focus()
+  }
+}
+
+function textProblem(text) {
+  if (!text || text.includes('\0')) return '请粘贴纯文本内容'
+  if (new TextEncoder().encode(text).length > 1024 * 1024) return '文本超过 1 MiB，请分段粘贴'
+  return ''
+}
+
+async function sendPaste(content) {
+  clearTimeout(pasteFallback)
+  const issue = textProblem(content)
+  if (issue) {
+    if ($('paste-dialog').open) $('paste-error').textContent = issue
+    else reportPaste(issue, true)
+    return
+  }
+  if ($('paste-send').disabled) { reportPaste('桌面尚未就绪或正在操作，请稍后再粘贴。', true); return }
+  const actor = session
+  const epoch = desktopEpoch
+  busyAction = 'paste'
+  updateControls()
+  resetPaste()
+  rfb?.focus()
+  reportPaste('正在发送文本…')
+  try {
+    await api('/api/paste', { method: 'POST', body: { content } })
+    if (actor === session && epoch === desktopEpoch) reportPaste('已发送粘贴，请在桌面确认。')
+  } catch (error) {
+    if (actor === session && epoch === desktopEpoch) reportPaste(error.message, true)
+  } finally {
+    if (actor === session) { busyAction = ''; updateControls() }
+  }
+}
+
+// Let the browser perform its trusted paste. Do not forward V to noVNC first:
+// that would paste the previous remote clipboard before the new text arrives.
+$('desktop').addEventListener('keydown', (event) => {
+  if (/^(Control|Meta)(Left|Right)$/.test(event.code)) pasteModifiers.add(event.code)
+  if (!(event.ctrlKey || event.metaKey) || event.altKey || (event.code !== 'KeyV' && event.key.toLowerCase() !== 'v')) return
+  event.stopImmediatePropagation()
+  // The modifier went to the desktop before we knew this was a paste.
+  // Release it before xdotool runs or the fallback dialog takes focus.
+  for (const code of pasteModifiers) {
+    event.target.dispatchEvent(new KeyboardEvent('keyup', { code, key: code.startsWith('Control') ? 'Control' : 'Meta',
+      bubbles: true, cancelable: true }))
+  }
+  pasteModifiers.clear()
+  if (event.repeat || $('paste-open').disabled) { event.preventDefault(); return }
+  clearTimeout(pasteFallback)
+  pasteFallback = setTimeout(openPaste, 500)
+}, true)
+$('desktop').addEventListener('keyup', (event) => pasteModifiers.delete(event.code), true)
+$('desktop').addEventListener('paste', (event) => {
+  event.preventDefault()
+  event.stopImmediatePropagation()
+  sendPaste(event.clipboardData?.getData('text/plain') || '')
+}, true)
+$('paste-open').addEventListener('click', openPaste)
+$('paste-cancel').addEventListener('click', resetPaste)
+$('paste-dialog').addEventListener('close', () => {
+  $('paste-text').value = $('paste-error').textContent = ''
+})
+$('paste-form').addEventListener('submit', (event) => {
+  event.preventDefault()
+  sendPaste($('paste-text').value)
 })
 $('status-refresh').addEventListener('click', () => { refreshStatus().catch((error) => toast(error.message, true)) })
 $('check-update').addEventListener('click', () => runAction('check_update', undefined, '已检查上游稳定版'))
@@ -450,20 +697,44 @@ $('network-toggle').addEventListener('click', () => {
 })
 $('restart').addEventListener('click', () => runAction('restart', undefined, '客户端已重启'))
 $('rollback').addEventListener('click', () => runAction('rollback', undefined, '已切回保留的上一版本'))
+$('import-format').addEventListener('change', renderImport)
+$('show-url').addEventListener('click', () => maskUrl($('subscription-url').type === 'text'))
+$('imports').addEventListener('toggle', () => { if (!$('imports').open) maskUrl() })
+document.addEventListener('visibilitychange', () => { if (document.hidden) maskUrl() })
+$('subscription-url').addEventListener('paste', (event) => {
+  const value = event.clipboardData?.getData('text/plain')
+  if (value && /[\r\n]/.test(value.trim())) {
+    event.preventDefault()
+    $('subscription-url').value = ''
+    $('import-error').textContent = '每次只能添加一条订阅链接'
+  }
+})
+$('import-form').addEventListener('input', () => { $('import-error').textContent = $('import-result').textContent = '' })
 $('import-form').addEventListener('submit', (event) => {
   event.preventDefault()
-  $('import-error').textContent = ''
-  const content = $('import-content').value.trim()
+  $('import-error').textContent = $('import-result').textContent = ''
+  const format = $('import-format').value
+  const subscription = format === 'subscription'
+  const content = $(subscription ? 'subscription-url' : 'import-content').value.trim()
   let message = ''
-  if (!content) message = '请先填写节点分享链接或 YAML 配置'
+  if (subscription) {
+    try {
+      const url = new URL(content)
+      if (!/^https?:\/\/[^/]/i.test(content) || !url.hostname || url.username || url.password || url.port === '0'
+          || /[\s\\\x00-\x1f\x7f-\x9f]/u.test(content)) throw new Error()
+      if (new TextEncoder().encode(content).length > 4096) message = '订阅链接超过 4096 字节'
+    } catch { message = '请粘贴一条完整的 HTTP 或 HTTPS 订阅链接' }
+    maskUrl()
+  } else if (!content) message = '请先填写节点分享链接或 YAML 配置'
   else if (new TextEncoder().encode(content).length > 1024 * 1024) message = '导入内容超过 1 MiB'
+  else if (/^\s*https?:\/\//im.test(content)) message = '请切换到「机场订阅链接」，每次添加一条'
   else if (identity?.app === 'v2rayn') {
     const badLine = content.split(/\r?\n/).findIndex((line) => line.trim() && !/^[a-z][a-z\d+.-]*:\/\//i.test(line.trim()))
     if (badLine >= 0) message = `第 ${badLine + 1} 行不是节点分享链接，请每行填写一条完整链接`
   } else if (/^[a-z][a-z\d+.-]*:\/\//i.test(content)) message = '此处需要 Clash / Mihomo YAML 配置，不能直接填写节点分享链接'
   if (message) { $('import-error').textContent = message; return }
-  runAction('import', { content, format: identity?.app === 'v2rayn' ? 'share-links' : 'clash' },
-    identity?.app === 'v2rayn' ? '已发送至 v2rayN，请在原版窗口确认导入结果' : '配置已导入并应用')
+  runAction('import', { content, format }, subscription ? '已发送，请在客户端确认订阅结果。'
+    : isV2() ? '已发送至 v2rayN，请在原版窗口确认导入结果' : '配置已导入并应用')
 })
 $('password-form').addEventListener('submit', async (event) => {
   event.preventDefault()

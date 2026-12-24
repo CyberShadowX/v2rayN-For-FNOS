@@ -10,8 +10,22 @@ const { chromium } = require(process.env.FNOS_PLAYWRIGHT_MODULE || 'playwright')
 const root = path.resolve(__dirname, '..')
 const pixel = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64')
 const rfb = `export default class RFB extends EventTarget {
-  constructor() { super(); window.desktopConnections = (window.desktopConnections || 0) + 1; setTimeout(() => this.dispatchEvent(new Event('connect')), 0) }
-  disconnect() {} sendCredentials() {}
+  constructor(container) {
+    super()
+    window.desktopConnections = (window.desktopConnections || 0) + 1
+    this.canvas = document.createElement('canvas')
+    this.canvas.tabIndex = -1
+    window.desktopKeys = []
+    for (const type of ['keydown', 'keyup']) this.canvas.addEventListener(type, (e) => {
+      window.desktopKeys.push(type + ':' + e.code)
+      e.preventDefault()
+    })
+    container.append(this.canvas)
+    setTimeout(() => this.dispatchEvent(new Event('connect')), 0)
+  }
+  focus() { this.canvas.focus() }
+  disconnect() { this.canvas.remove() }
+  sendCredentials() {}
 }`
 let server, base, browser, context, page, fixture
 
@@ -102,6 +116,9 @@ before(async () => {
         json(response, fixture.status); return
       }
       if (url.pathname === '/api/import') {
+        if (value.format === 'subscription') {
+          json(response, { ok: true, message: '已发送至客户端，请确认订阅结果' }); return
+        }
         json(response, { ok: true, message: fixture.app === 'v2rayn'
           ? '已发送至 v2rayN，请在原版窗口确认导入结果' : '配置已导入并应用' }); return
       }
@@ -122,10 +139,12 @@ beforeEach(async (testContext) => {
   context = await browser.newContext({ viewport: { width: 1440, height: 1000 },
     reducedMotion: realMotion ? 'no-preference' : 'reduce' })
   page = await context.newPage()
+  fixture.errors = []
+  page.on('pageerror', (error) => fixture.errors.push(error.message))
   // CSS transitions use the renderer clock; this test uses real time to verify them.
   if (!realMotion) await page.clock.install()
 })
-afterEach(async () => { await context.close() })
+afterEach(async () => { await context.close(); assert.deepEqual(fixture.errors, []) })
 
 async function open(expected = 'off') {
   await page.goto(base)
@@ -177,6 +196,44 @@ test('a fast no-op update is visible without seeing a busy poll or reconnecting 
   await page.clock.fastForward(5000)
   assert.match(await page.locator('#update-note').textContent(), /无需重启/)
   assert.equal(await page.evaluate(() => window.desktopConnections),1)
+})
+
+test('one click covers five programs plus GeoFiles and distinguishes partial or skipped rules', async () => {
+  const cores = {
+    xray: {current:'26.11.9',latest:'26.12.22',available:true},
+    mihomo: {current:'1.19.35',latest:'1.19.35',available:false},
+    sing_box: {current:'1.14.9',latest:'1.14.11',available:true}
+  }
+  const completed = {previous_version:'7.25.6',version:'7.25.6',previous_network_version:'1.19.35',
+    network_version:'1.19.35',client_cores:cores,geo:{total:20,changed:2},result:'updated',success:true,
+    finished_at:'2026-12-24T09:00:00Z'}
+  fixture.onUpdate = async (action, response) => {
+    if (action === '/api/check_update') {
+      json(response,{current:'7.25.6',latest:'7.25.6',network_current:'1.19.35',network_latest:'1.19.35',
+        available:true,client_available:false,network_available:false,client_cores:cores})
+      return
+    }
+    fixture.status = status({last_update:completed})
+    json(response,{updating:true})
+  }
+  await open()
+  await page.locator('#check-update').click()
+  await page.waitForFunction(() => document.querySelector('#update-state').textContent === '2 项可更新')
+  await page.locator('#update-details summary').click()
+  assert.equal(await page.locator('#update-items dt').count(),6)
+  assert.match(await page.locator('#update-items').textContent(), /一键更新时核对/)
+  await page.locator('#update').click()
+  await page.waitForFunction(() => document.querySelector('#update-state').textContent === '更新成功')
+  assert.deepEqual(fixture.posts.map(p=>p.action),['/api/check_update','/api/update'])
+  assert.match(await page.locator('#update-items').textContent(), /26\.11\.9 → 26\.12\.22/)
+  assert.match(await page.locator('#update-note').textContent(), /20\/20.*2 个文件/)
+  for (const [result,label] of [['partial','部分完成'],['custom_geo','规则已跳过']]) {
+    fixture.status = status({last_update:{...completed,result,success:result==='custom_geo',
+      geo:{error:'规则源提示',skipped:result==='custom_geo'}}})
+    await page.clock.fastForward(4001)
+    await page.waitForFunction((expected) => document.querySelector('#update-state').textContent === expected,label)
+    assert.match(await page.locator('#update-note').textContent(), /规则源提示/)
+  }
 })
 
 test('GeoFiles reports the actual file, progress and successful count without a desktop reconnect', async () => {
@@ -393,8 +450,8 @@ test('a delayed unauthorized poll from the old session cannot log out a new logi
 
 test('v2rayN accepts generic share links and does not claim confirmed native import', async () => {
   await open()
-  await page.locator('#import-form').locator('xpath=..').locator('summary').click()
-  assert.equal(await page.locator('#import-format option').count(), 1)
+  assert.equal(await page.locator('#import-format option').count(), 2)
+  await page.selectOption('#import-format', 'share-links')
   assert.equal(await page.locator('#import-format').inputValue(), 'share-links')
   assert.match(await page.locator('#import-format').innerText(), /节点分享链接/)
   await page.locator('#import-content').fill('vmess://fixture-example\nvless://fixture-example')
@@ -407,11 +464,11 @@ test('v2rayN accepts generic share links and does not claim confirmed native imp
   assert.equal(fixture.posts.length, 1)
 })
 
-test('Clash exposes YAML only and rejects an obvious share URI before sending', async () => {
+test('Clash exposes YAML and subscription, rejects an obvious share URI before sending', async () => {
   fixture.app = 'clash'; fixture.status = status()
   await open()
-  await page.locator('#import-form').locator('xpath=..').locator('summary').click()
-  assert.equal(await page.locator('#import-format option').count(), 1)
+  assert.equal(await page.locator('#import-format option').count(), 2)
+  await page.selectOption('#import-format', 'clash')
   assert.equal(await page.locator('#import-format').inputValue(), 'clash')
   await page.locator('#import-content').fill('vmess://fixture-example')
   await page.locator('#import-submit').click()
@@ -421,6 +478,152 @@ test('Clash exposes YAML only and rejects an obvious share URI before sending', 
   await page.locator('#import-submit').click()
   await page.waitForFunction(() => document.getElementById('toast').textContent.includes('导入并应用'))
   assert.equal(fixture.posts.at(-1).value.format, 'clash')
+})
+
+for (const app of ['v2rayn', 'clash']) {
+  test(app + ' sends one masked subscription and shows the correct network advice', async () => {
+    fixture.app = app
+    fixture.status = status({version: app === 'v2rayn' ? '7.25.6' : '2.5.10', network_version: '1.19.34'})
+    await open()
+    assert.equal(await page.inputValue('#import-format'), 'subscription')
+    assert.equal(await page.getAttribute('#subscription-url','type'), 'password')
+    assert.match(await page.innerText('#proxy-advice'), app === 'v2rayn' ? /不改变/ : /关闭/)
+    assert.match(await page.innerText('#routing-advice'), app === 'v2rayn' ? /V4/ : /Rule/)
+    await page.locator('[data-tip=proxy]').hover()
+    assert.match(await page.innerText('#setting-tip'), app === 'v2rayn' ? /清除系统代理/ : /Clash/)
+    await page.keyboard.press('Escape')
+    assert.ok(await page.isHidden('#setting-tip'))
+    await page.focus('[data-tip=routing]')
+    assert.match(await page.innerText('#setting-tip'), app === 'v2rayn' ? /全局代理/ : /GLOBAL/)
+    await page.keyboard.press('Escape')
+    await page.mouse.move(10,10)
+    await page.focus('#subscription-url')
+    await screenshot(app + '-subscription')
+    if (process.env.FNOS_UI_SCREENSHOTS === '1') {
+      await page.locator('#subscription-url').blur()
+      await page.locator('.management').screenshot({path:path.join(root,'work','ui-browser-fixtures',app+'-panel.png')})
+    }
+    for (const invalid of ['vmess://example', 'https://', 'http://a b', 'https://a.invalid:90000']) {
+      await page.fill('#subscription-url', invalid)
+      await page.click('#import-submit')
+      assert.match(await page.innerText('#import-error'), /HTTP/)
+    }
+    assert.equal(fixture.posts.length,0)
+    const value = 'https://example.invalid/source?a=1%2B&b=2+3'
+    await page.fill('#subscription-url',value)
+    await page.click('#show-url')
+    assert.equal(await page.getAttribute('#subscription-url','type'), 'text')
+    await page.click('#import-submit')
+    await page.waitForFunction(() => document.getElementById('import-result').textContent.includes('已发送'))
+    assert.equal(await page.inputValue('#subscription-url'), '')
+    assert.equal(await page.getAttribute('#subscription-url','type'), 'password')
+    assert.deepEqual(fixture.posts,[{action:'/api/import', value:{format:'subscription',content:value}}])
+    assert.equal((await page.innerText('body')).includes(value),false)
+  })
+
+  test(app + ' intercepts paste only inside the connected desktop, without forwarding stale Ctrl+V', async () => {
+    fixture.app = app; fixture.status = status()
+    await open()
+    await page.waitForFunction(() => !document.getElementById('paste-open').disabled)
+    await page.focus('#desktop canvas')
+    await page.keyboard.down('Control')
+    const sample = '  桌面粘贴\n第二行  '
+    await page.evaluate((text) => {
+      const target = document.activeElement
+      target.dispatchEvent(new KeyboardEvent('keydown', { key:'v',code:'KeyV',ctrlKey:true,bubbles:true,cancelable:true }))
+      const data = new DataTransfer()
+      data.setData('text/plain', text)
+      target.dispatchEvent(new ClipboardEvent('paste', {clipboardData:data, bubbles:true, cancelable:true}))
+    }, sample)
+    await page.keyboard.up('Control')
+    await page.waitForFunction(() => document.getElementById('paste-status').textContent.includes('已发送'))
+    const keys = await page.evaluate(() => window.desktopKeys)
+    assert.deepEqual(keys.slice(0,2),['keydown:ControlLeft','keyup:ControlLeft'])
+    assert.ok(!keys.includes('keydown:KeyV'))
+    assert.deepEqual(fixture.posts,[{action:'/api/paste',value:{content:sample}}])
+    await page.locator('#subscription-url').evaluate((field) => {
+      const data = new DataTransfer()
+      data.setData('text/plain', 'https://a.invalid\nhttps://b.invalid')
+      field.dispatchEvent(new ClipboardEvent('paste',{clipboardData:data,bubbles:true,cancelable:true}))
+    })
+    assert.match(await page.innerText('#import-error'),/一条/)
+    assert.equal(fixture.posts.length,1)
+    await page.click('#paste-open')
+    await page.fill('#paste-text', '手动粘贴')
+    await page.click('#paste-send')
+    await page.waitForFunction(() => document.getElementById('paste-status').textContent.includes('已发送'))
+    assert.equal(await page.inputValue('#paste-text'),'')
+    assert.equal(await page.evaluate(() => document.activeElement.tagName),'CANVAS')
+    assert.deepEqual(fixture.posts.at(-1),{action:'/api/paste',value:{content:'手动粘贴'}})
+  })
+}
+
+test('Chrome routes a real Ctrl+V on the canvas to the paste handler exactly once', async () => {
+  await open()
+  await page.waitForFunction(() => !document.getElementById('paste-open').disabled)
+  await page.focus('#desktop canvas')
+  // Substitute fixture text before app handlers run. Never inspect host clipboard data.
+  await page.evaluate(() => {
+    window.addEventListener('paste', event => {
+      const data = new DataTransfer()
+      data.setData('text/plain', '本地测试')
+      Object.defineProperty(event, 'clipboardData', {value:data})
+    }, {capture:true, once:true})
+  })
+  await page.keyboard.press('Control+v')
+  await page.waitForFunction(() => document.getElementById('paste-status').textContent.includes('已发送'), null, {timeout:2500})
+  assert.deepEqual(fixture.posts,[{action:'/api/paste',value:{content:'本地测试'}}])
+})
+
+test('missing paste event offers manual entry, rejects oversized text and clears on cancel', async () => {
+  await open()
+  await page.waitForFunction(() => !document.getElementById('paste-open').disabled)
+  await page.locator('#desktop canvas').dispatchEvent('keydown',{key:'v',code:'KeyV',metaKey:true})
+  await page.clock.runFor(550)
+  assert.ok(await page.isVisible('#paste-dialog'))
+  await page.locator('#paste-text').evaluate((field) => { field.value = '字'.repeat(350000) })
+  await page.click('#paste-send')
+  assert.match(await page.innerText('#paste-error'),/1 MiB/)
+  await page.click('#paste-cancel')
+  assert.equal(await page.inputValue('#paste-text'),'')
+  assert.equal(fixture.posts.length,0)
+})
+
+test('mobile and tablet hints stay in view, expanded sections do not overflow', async () => {
+  fixture.app = 'clash'; fixture.status = status({version:'2.5.10'})
+  await open()
+  for (const width of [320, 390, 768, 1024, 1366]) {
+    await page.setViewportSize({width,height:768})
+    await page.click('[data-tip=tun]')
+    const tip = await page.locator('#setting-tip').boundingBox()
+    assert.ok(tip && tip.x >= 0 && tip.x + tip.width <= width && tip.y >= 0 && tip.y + tip.height <= 768, JSON.stringify({width,tip}))
+    await page.keyboard.press('Escape')
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true)
+    assert.equal(await page.locator('.management').evaluate(el => el.scrollWidth <= el.clientWidth),true)
+  }
+})
+
+test('touch users can open explanations and use manual paste in the fullscreen desktop', async () => {
+  const touch = await browser.newContext({ viewport:{width:390,height:844},hasTouch:true,isMobile:true })
+  try {
+    const phone = await touch.newPage()
+    await phone.goto(base)
+    await phone.waitForFunction(() => !document.getElementById('paste-open').disabled)
+    assert.ok(await phone.isVisible('.touch-hint'))
+    await phone.tap('[data-tip=proxy]')
+    assert.ok(await phone.isVisible('#setting-tip'))
+    await phone.tap('#subscription-url')
+    assert.ok(await phone.isHidden('#setting-tip'))
+    await phone.tap('#fullscreen')
+    await phone.waitForFunction(() => document.fullscreenElement?.id === 'desktop-panel',null,{timeout:3000})
+    await phone.tap('#paste-open')
+    await phone.fill('#paste-text','触屏测试')
+    await phone.tap('#paste-send')
+    await phone.waitForFunction(() => document.getElementById('paste-status').textContent.includes('已发送'))
+    assert.deepEqual(fixture.posts,[{action:'/api/paste',value:{content:'触屏测试'}}])
+    await phone.tap('#fullscreen')
+    await phone.waitForFunction(() => !document.fullscreenElement)
+  } finally { await touch.close() }
 })
 
 test('password validation preserves spaces and successful change clears fields and returns to login', async () => {

@@ -2,6 +2,7 @@
 from __future__ import annotations
 import argparse
 import asyncio
+from contextlib import ExitStack
 import hashlib
 import importlib
 import json
@@ -17,12 +18,14 @@ import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from datetime import datetime,timezone
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from runtime import geofiles, updater
+from runtime import client_cores, geofiles, updater
+from runtime.desktop_input import subscription_url
 from runtime.init_state import initialize
 from runtime.network import SOCKS_DISCONNECTED, socks_ready
 
@@ -140,7 +143,8 @@ class Supervisor:
         else:raise RuntimeError('Virtual desktop did not start')
         vnc_password=json.loads((self.ui/'portal.json').read_text())['vnc_password']
         self.as_user(['x11vnc','-storepasswd',vnc_password,str(self.ui/'vnc.pass')],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-        self.spawn('vnc',['x11vnc','-display',self.env['DISPLAY'],'-auth',auth,'-rfbport',str(self.meta['vnc_port']),'-localhost','-rfbauth',self.ui/'vnc.pass','-forever','-shared','-noxdamage','-repeat'])
+        # Do not rebroadcast text sent through the paste API to every VNC viewer.
+        self.spawn('vnc',['x11vnc','-display',self.env['DISPLAY'],'-auth',auth,'-rfbport',str(self.meta['vnc_port']),'-localhost','-rfbauth',self.ui/'vnc.pass','-forever','-shared','-noxdamage','-repeat','-noclipboard'])
         self.start_desktop()
         self.spawn('portal',['python3',self.base/'runtime/portal.py','--state',self.ui,'--port',str(self.meta['port']),'--title',self.meta['title'],'--vnc-port',str(self.meta['vnc_port'])])
 
@@ -272,23 +276,84 @@ class Supervisor:
 
     def check_update(self):
         from adapters import mihomo
+        version = self.current['version']
+        core_version = self.network_release()['version']
         try:
+            if self.app == 'v2rayn':
+                assets, cores = self.desktop_plan(lambda _: None)
+                gui = assets['client']['version']
+                helper = assets['network']['version']
+                network_change = updater.newer(helper,core_version)
+                return {'current':version,'latest':gui,'client_available':updater.newer(gui,version),
+                        'network_current':core_version,
+                        'network_latest':helper,'network_available':network_change,'client_cores':cores,
+                        'available':updater.newer(gui,version) or network_change
+                                    or any(row['available'] for row in cores.values())}
             asset=updater.latest(self.adapter,self.meta['socks_port'],cancel=self.closing)
             helper=updater.latest(mihomo,self.meta['socks_port'],cancel=self.closing)
+        except client_cores.CustomCore as error:
+            raise RuntimeError(str(error)) from error
         except Exception as error:
             raise RuntimeError('检查更新失败，'+updater.error_text(error)) from error
-        core_version=self.network_release()['version']
         core_available=helper['version']!=core_version
         return {'current':self.current['version'],'latest':asset['version'],
                 'available':asset['version']!=self.current['version'] or core_available,
                 'network_available':core_available,'network_current':core_version,'network_latest':helper['version']}
 
-    def sync_v2rayn_bin(self):
-        if self.app!='v2rayn':return
-        target=self.profile/'v2rayN'/'bin'
-        if target.parent.is_symlink() or not target.parent.resolve().is_relative_to(self.profile):raise ValueError('Unsafe profile layout')
-        code='import pathlib,shutil,sys;t=pathlib.Path(sys.argv[2]);t.unlink() if t.is_symlink() else (shutil.rmtree(t) if t.exists() else None);shutil.copytree(sys.argv[1],t)'
-        self.as_user(['python3','-c',code,Path(self.current['path'])/'bin',target])
+    def core_versions(self, folder):
+        try:
+            result = self.as_user(['python3','-IB',self.base/'runtime/client_cores.py','versions',folder],
+                                  stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
+        except subprocess.CalledProcessError as error:
+            if error.returncode == client_cores.CUSTOM_EXIT:
+                raise client_cores.CustomCore() from None
+            raise
+        return client_cores.validated_versions(json.loads(result.stdout))
+
+    def desktop_plan(self, report):
+        report('读取桌面内核版本')
+        versions = self.core_versions(self.profile/'v2rayN/bin')
+        assets = client_cores.catalog(self.meta['socks_port'],self.closing,report)
+        return assets, client_cores.compare(versions,assets)
+
+    def prepare_desktop(self, scratch, assets, cores):
+        updater.protect_staging(scratch)
+        port = self.meta['socks_port']
+        client_cores.stage(scratch,assets,cores,port,self.closing,self.progress)
+        geo_dir = scratch/'geo'
+        geo_dir.mkdir(mode=0o700)
+        os.chown(geo_dir,self.account.pw_uid,self.account.pw_gid)
+        scratch.chmod(0o755)
+        if any(row['available'] for row in cores.values()):
+            self.progress('验证新内核能否运行')
+            staged = self.core_versions(scratch)
+            for key,row in cores.items():
+                if row['available'] and staged[key] != row['latest']:
+                    self.progress('验证 ' + client_cores.LABELS[key] + ' 版本')
+                    raise ValueError('Unexpected staged version')
+        self.progress('读取 GeoFiles 清单')
+        try:
+            total, changed = geofiles.run_worker(self.user,self.env,self.profile/'v2rayN',port,
+                                                 self.closing,self.progress,prepare=geo_dir)
+            return {'total':total,'changed':changed}
+        except geofiles.GeoError as error:
+            # An inaccessible rule source must not block independently verified
+            # program upgrades. Never continue past a concurrent write or cancel.
+            if self.closing.is_set() or error.code not in (
+                    'custom','unsupported','http','connection','timeout','certificate','invalid','limit','source'):
+                raise
+            return {'error':geofiles.error_text(error),'skipped':error.code=='custom'}
+
+    def sync_v2rayn_bin(self, scratch, cores, changed, gui_changed):
+        data = {'versions':cores, 'geo_count':changed,
+                'bundle':str(Path(self.current['path'])/'bin') if gui_changed else None}
+        # On timeout kill and reap the actual writer before rollback, never
+        # just a runuser wrapper that could leave the writer alive.
+        subprocess.run([sys.executable,'-IB',self.base/'runtime/client_cores.py','apply',
+                        self.profile/'v2rayN',scratch],input=json.dumps(data).encode(),
+                       user=self.account.pw_uid,group=self.account.pw_gid,extra_groups=[],
+                       env=self.env,cwd=self.base,check=True,timeout=55,
+                       stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
 
     def restore_profile(self,snapshot):
         snapshot=Path(snapshot)
@@ -327,7 +392,7 @@ class Supervisor:
                 or state.get('network_phase') != 'active' or state.get('network_needs_recovery')):
             raise RuntimeError('网络接管未恢复')
 
-    def transaction(self,target,apply_changes):
+    def transaction(self,target,apply_changes,*,remember=True):
         """Quiesce, snapshot, journal, apply, verify; every failure recovers or reports recovery failure."""
         old=self.current.copy();was_active=self.takeover_requested();require_proxy=was_active or self.proxy_ready()
         backup=None;changed=False
@@ -344,9 +409,14 @@ class Supervisor:
             self.start_desktop();self.verify_desktop(require_proxy=require_proxy)
             if self.closing.is_set():raise RuntimeError('Application is stopping')
             if was_active:self.reactivate()
-            self.current['previous']={'release':old,'profile':str(backup)}
+            if remember:
+                self.current['previous']={'release':old,'profile':str(backup)}
             atom_json(self.current_file,self.current)
             (self.private/'transaction.json').unlink()
+            if not remember:
+                # A rule-only reload must not displace the user's program
+                # rollback point or accumulate a full profile on every click.
+                shutil.rmtree(backup,ignore_errors=True)
         except Exception as failure:
             try:
                 self.network_off(preserve=True);self.stop_process('desktop')
@@ -408,6 +478,58 @@ class Supervisor:
                 'stage':self.update_stage,'finished_at':datetime.now(timezone.utc).isoformat(),
                 **({'error':error} if error else {}),**extra}
 
+    def update_programs(self, force, details):
+        """Download while connected, then apply the complete plan in at most one restart."""
+        releases = self.var/'releases'
+        with ExitStack() as stack:
+            assets = None
+            core_change = False
+            geo = {}
+            if self.app == 'v2rayn':
+                catalog, cores = self.desktop_plan(self.progress)
+                details['client_cores'] = cores
+                assets = catalog['client'],catalog['network']
+                core_change = any(row['available'] for row in cores.values())
+                scratch = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=releases,prefix='.desktop-')))
+                geo = self.prepare_desktop(scratch,catalog,cores)
+                details['geo'] = geo
+
+            staged = updater.stage(self.adapter,releases,self.meta['socks_port'],
+                cancel=self.closing,compatibility_dir=self.base/'compat',progress=self.progress,
+                current=None if force else self.current,current_core=None if force else self.network_release(),
+                assets=assets)
+            with self.lock:
+                if self.closing.is_set():
+                    raise RuntimeError('Application is stopping')
+                gui_change = staged is not None and staged['path'] != self.current['path']
+                changed = geo.get('changed',0)
+                if gui_change or core_change or changed:
+                    self.progress('切换并验证客户端' if gui_change else '重载并验证桌面内核')
+                    def apply():
+                        if self.app == 'v2rayn':
+                            self.sync_v2rayn_bin(scratch,cores,changed,gui_change)
+                    self.transaction(staged or self.current,apply,remember=bool(staged or core_change))
+                    self.message='更新成功，客户端已重载'
+                    result='updated'
+                elif staged is not None:
+                    self.progress('切换并验证网络组件')
+                    self.switch_network_core(staged)
+                    self.message='网络组件已更新，桌面未重启'
+                    result='network_updated'
+                else:
+                    self.message='当前已是最新，无需重启'
+                    result='current'
+                if geo.get('error'):
+                    self.progress('GeoFiles')
+                    if geo.get('skipped'):
+                        result='custom_geo'
+                        self.message='程序检查完成，自定义 GeoFiles 已跳过'
+                    else:
+                        result='partial' if result!='current' else 'failed'
+                        self.message='GeoFiles 更新失败，已保留原规则'
+                        return self.update_record(result,geo['error'],**details)
+                return self.update_record(result,**details)
+
     def update_job(self,force=False,geo=False):
         self.progress('读取 GeoFiles 清单' if geo else '检查客户端版本')
         before = {'previous_version':self.current['version'],
@@ -424,29 +546,12 @@ class Supervisor:
                                                    total=total,changed=changed,**before)
                 self.message=f'GeoFiles 已核对 {total} 个文件，更新 {changed} 个'
                 return
-            # Keep the watchdog running during metadata checks and downloads.
-            staged=updater.stage(self.adapter,self.var/'releases',self.meta['socks_port'],
-                cancel=self.closing,compatibility_dir=self.base/'compat',progress=self.progress,
-                current=None if force else self.current,current_core=None if force else self.network_release())
-            with self.lock:
-                if self.closing.is_set():raise RuntimeError('Application is stopping')
-                if staged is None:
-                    result='current'
-                    self.message='客户端与网络组件均已是最新稳定版，无需重启'
-                elif staged['path']==self.current['path']:
-                    self.progress('切换并验证网络组件')
-                    self.switch_network_core(staged)
-                    result='network_updated'
-                    self.message='网络组件已更新，桌面未重启'
-                else:
-                    self.progress('切换客户端并验证启动状态')
-                    self.transaction(staged,self.sync_v2rayn_bin)
-                    result='updated'
-                    self.message='上游客户端已更新，用户配置已保留'
-                self.last_update=self.update_record(result,**before)
+            self.last_update=self.update_programs(force,before)
         except Exception as error:
             if isinstance(error,geofiles.GeoError):
                 result,reason='failed',geofiles.error_text(error)
+            elif isinstance(error,client_cores.CustomCore):
+                result,reason='failed',str(error)
             elif isinstance(error,RecoveryFailed):
                 result,reason='recovery_failed','自动恢复未完成，请检查客户端与接管状态'
             elif isinstance(error,RolledBack):
@@ -500,20 +605,36 @@ class Supervisor:
             self.message+='。最近结果无法写入磁盘'
         return self.status()
 
+    def desktop_input(self, mode, content):
+        if not isinstance(content,str) or '\0' in content or not 0<len(content.encode())<=1024*1024:
+            raise ValueError('请提供不超过 1 MiB 的纯文本')
+        try:
+            self.as_user(['python3','-I',self.base/'runtime/desktop_input.py',mode],
+                         input=content.encode(),stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=8)
+        except (OSError,subprocess.SubprocessError):
+            if mode=='clash-subscription':
+                raise ValueError('Clash 未确认接收。请检查「订阅」页，也可点链接输入框后按 Ctrl+V 手动导入。') from None
+            raise ValueError('未确认粘贴。请检查桌面连接和目标窗口后重试。') from None
+
     def import_nodes(self,request):
         content=request.get('content','')
         if not isinstance(content,str) or not 0<len(content.encode())<=1024*1024:raise ValueError('导入内容为空或超过限制')
         fmt=request.get('format','share-links' if self.app=='v2rayn' else 'clash')
+        if fmt=='subscription':
+            url=subscription_url(content)
+            if self.app=='clash':
+                self.desktop_input('clash-subscription',url)
+                message='已发送至 Clash，请在「订阅」确认导入结果并选择配置。'
+            else:
+                self.desktop_input('v2rayn-import',url)
+                message='已发送至 v2rayN，请在「订阅分组」确认并更新订阅，再选择节点。'
+            return {'ok':True,'format':fmt,'message':message}
         if self.app=='v2rayn':
             if fmt not in ('share-links','vless'):raise ValueError('此客户端需要节点分享链接，请在原版客户端中导入其他配置格式')
             links=[line.strip() for line in content.splitlines() if line.strip()]
             if not links or any(not re.match(r'^[A-Za-z][A-Za-z0-9+.-]*://\S',line) for line in links):
                 raise ValueError('请填写节点分享链接，每行一条；不要在此粘贴 YAML 配置')
-            self.as_user(['xclip','-selection','clipboard'],input=content.encode(),stdout=subprocess.DEVNULL)
-            p=self.as_user(['xdotool','search','--name','v2rayN'],capture_output=True,text=True)
-            window=p.stdout.splitlines()[0]
-            self.as_user(['xdotool','windowactivate','--sync',window])
-            self.as_user(['xdotool','key','--clearmodifiers','ctrl+v'])
+            self.desktop_input('v2rayn-import',content)
             self.message='节点链接已发送至 v2rayN，请在原版窗口确认导入结果';return {**self.status(),'format':'share-links'}
         if fmt!='clash':raise ValueError('此客户端需要 Clash / Mihomo YAML 配置')
         import yaml
@@ -538,6 +659,17 @@ class Supervisor:
         action=request.get('action')
         if action=='status':return self.status()
         if action=='check_update':return self.check_update()
+        # Never queue desktop keystrokes behind a restart or profile switch.
+        if action=='paste' or (action=='import' and (self.app=='v2rayn' or request.get('format')=='subscription')):
+            if not self.lock.acquire(blocking=False):
+                raise ValueError('客户端正在操作，请确认窗口后重试。')
+            try:
+                if self.closing.is_set() or self.updating:
+                    raise ValueError('应用正在停止或更新，请稍后操作。')
+                if action=='import':return self.import_nodes(request)
+                self.desktop_input('paste',request.get('content'))
+                return {'ok':True,'message':'已发送粘贴，请在桌面确认。'}
+            finally:self.lock.release()
         with self.lock:
             if self.closing.is_set():raise ValueError('应用正在停止')
             if self.updating and action!='network_off':
@@ -635,7 +767,8 @@ class Supervisor:
         for sig in (signal.SIGTERM,signal.SIGINT):loop.add_signal_handler(sig,stop.set)
         try:
             if path.exists():path.unlink()
-            server=await asyncio.start_unix_server(self.control,path=path,limit=1024*1024+4096)
+            # JSON escaping can expand one byte of clipboard text to six.
+            server=await asyncio.start_unix_server(self.control,path=path,limit=6*1024*1024+4096)
             path.chmod(0o660);os.chown(path,0,self.account.pw_gid)
             # Recover a dead predecessor before starting a desktop, regardless
             # of proxy readiness or the saved network enable preference.

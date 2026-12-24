@@ -78,10 +78,12 @@ def progress_text(event):
     return f"GeoFiles {done}/{total} · {event['file']}{suffix}"
 
 
-def run_worker(user, env, root, port, cancel, report):
+def run_worker(user, env, root, port, cancel, report, *, prepare=None):
     """Bound the unprivileged worker's lifetime and validate its output before relaying it."""
     args = ['runuser','-u',user,'--preserve-environment','--','python3','-IBu',
             str(Path(__file__).resolve()),str(root),str(port)]
+    if prepare is not None:
+        args.append(str(prepare))
     deadline = time.monotonic()+165
     with subprocess.Popen(args,env=env,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
                           stdin=subprocess.DEVNULL,start_new_session=True) as child:
@@ -308,19 +310,22 @@ def _downloads(files, get, report, deadline):
         yield name,data
 
 
-def refresh(root, get, report):
+def refresh(root, get, report, *, prepare=None):
     """Stage and validate the whole set before replacing any live file."""
     files = plan(root)
     folders = (root, root/'bin', root/'bin'/'srss')
     if any(folder.is_symlink() for folder in folders):
         raise GeoError('conflict')
-    folders[-1].mkdir(exist_ok=True)
+    if prepare is None:
+        folders[-1].mkdir(exist_ok=True)
     baseline = {name:fingerprint(destination(root,name)) for name in files}
     deadline = time.monotonic() + 125
     total = 0
     changed = []
-    stage = Path(tempfile.mkdtemp(prefix='.fn-geo-',dir=root/'bin'))
-    retain = False
+    stage = prepare if prepare is not None else Path(tempfile.mkdtemp(prefix='.fn-geo-',dir=root/'bin'))
+    # The one-click supervisor owns the outer temporary directory and removes
+    # it after the single transaction. Standalone refresh owns its stage.
+    retain = prepare is not None
     try:
         for name,data in _downloads(files,get,report,deadline):
             total += len(data)
@@ -331,11 +336,16 @@ def refresh(root, get, report):
                 with target.open('rb') as old:
                     if hashlib.file_digest(old,'sha256').digest() == hashlib.sha256(data).digest():
                         continue
-            (stage/name).write_bytes(data)
+            with (stage/name).open('xb') as output:
+                output.write(data)
             changed.append(name)
         if (any(folder.is_symlink() for folder in folders) or plan(root) != files
                 or any(fingerprint(destination(root,n)) != baseline[n] for n in files)):
             raise GeoError('conflict')
+        if prepare is not None:
+            with (stage/'ready.json').open('x',encoding='utf-8') as out:
+                json.dump({'baseline':baseline,'changed':changed},out)
+            return len(files),len(changed)
         committed = []
         try:
             for name in changed:
@@ -364,6 +374,33 @@ def refresh(root, get, report):
             shutil.rmtree(stage,ignore_errors=True)
 
 
+def publish_prepared(root, stage, count):
+    """Apply a validated batch as the desktop user, inside the profile transaction."""
+    folders = (root,root/'bin',root/'bin'/'srss',stage)
+    manifest = stage/'ready.json'
+    if (any(path.is_symlink() for path in folders) or manifest.is_symlink()
+            or not manifest.is_file() or manifest.stat().st_size > 65536):
+        raise GeoError('conflict')
+    ready = json.loads(manifest.read_text(encoding='utf-8'))
+    expected = ready['baseline']
+    changed = ready['changed']
+    files = plan(root)
+    if (set(files) != set(expected) or len(changed) != count or len(set(changed)) != count
+            or not set(changed).issubset(files)):
+        raise GeoError('conflict')
+    for name in files:
+        fp = fingerprint(destination(root,name))
+        if (list(fp) if fp else None) != expected[name]:
+            raise GeoError('conflict',name)
+    for name in changed:
+        source = stage/name
+        if not fingerprint(source) or not valid(name, source.read_bytes()):
+            raise GeoError('invalid',name)
+    folders[2].mkdir(exist_ok=True)
+    for name in changed:
+        os.replace(stage/name,destination(root,name))
+
+
 def main():
     if os.geteuid() == 0:
         raise SystemExit('GeoFiles must run as the desktop user')
@@ -375,7 +412,8 @@ def main():
         print(json.dumps(data),flush=True)
     client = Downloader(int(sys.argv[2]))
     try:
-        count,changed = refresh(Path(sys.argv[1]),client.get,report)
+        prepare = Path(sys.argv[3]) if len(sys.argv)>3 else None
+        count,changed = refresh(Path(sys.argv[1]),client.get,report,prepare=prepare)
         report({'total':count,'changed':changed})
     except GeoError as error:
         report({'error':error.code,'file':error.name})

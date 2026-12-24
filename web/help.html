@@ -24,12 +24,13 @@
 </head>
 <body>
   <main class="guide">
-    <header class="guide-header"><img class="app-mark" src="/assets/icon-256.png" width="48" height="48" alt=""><div><h1>使用说明</h1><p class="hint">飞牛封装 1.0.8 · 本页随安装包提供，可离线阅读</p></div></header>
+    <header class="guide-header"><img class="app-mark" src="/assets/icon-256.png" width="48" height="48" alt=""><div><h1>使用说明</h1><p class="hint">飞牛封装 1.0.10 · 本页随安装包提供，可离线阅读</p></div></header>
     <p><a href="/">返回应用</a></p>
-    <nav class="guide-nav" aria-label="说明目录"><a href="#modes">日常设置</a><a href="#network">网络开关与切换</a><a href="#import">导入配置</a><a href="#updates">更新与回滚</a><a href="#access">访问方式</a><a href="#recovery">恢复与反馈</a></nav>
+    <nav class="guide-nav" aria-label="说明目录"><a href="#modes">日常设置</a><a href="#network">网络开关与切换</a><a href="#import">本机粘贴与订阅</a><a href="#updates">更新与回滚</a><a href="#access">访问方式</a><a href="#recovery">恢复与反馈</a></nav>
 
     <section id="modes" class="guide-card">
-      <h2>日常设置：由右侧 NAS 网络统一接管</h2>
+      <h2>按使用场景搭配设置</h2>
+      <p>初次使用先<a href="#import">导入订阅或节点</a>，在客户端选好可用线路。要让 NAS 和 Docker 按规则联网，只需打开网页的「网络接管」。推荐设置需要在客户端内自行核对。</p>
       <table class="guide-table"><thead><tr><th>设置</th><th>v2rayN</th><th>Clash Verge Rev</th></tr></thead><tbody>
         <tr><td>客户端内置 TUN／虚拟网卡</td><td>关闭</td><td>关闭</td></tr>
         <tr><td>客户端系统代理</td><td>不改变系统代理</td><td>关闭</td></tr>
@@ -40,6 +41,14 @@
       <p><strong>TUN 决定如何接管流量，路由规则决定流量怎么出去。</strong>开启 TUN 不等于所有网站都走远端节点。V4 是路由规则版本，与 IPv4／IPv6 开关不同。</p>
       <p>如果此前在 NAS 的 v2rayN 中选过“自动配置系统代理”，先选一次“清除系统代理”，再切到“不改变系统代理”。“不改变”不会自动清掉旧设置。Windows 电脑原先的“自动配置系统代理＋V4 绕过大陆”可以继续保持。</p>
       <p>Clash 的直连和代理策略取决于配置中的 <code>rules</code>。只导入节点列表，不一定就有完整的大陆绕过规则。</p>
+      <h2>什么时候切换模式</h2>
+      <ul>
+        <li><strong>日常分流</strong>　打开网络接管，按上表选路由。进入客户端的流量会按规则直连或走节点。</li>
+        <li><strong>临时全局代理</strong>　保持接管开启。v2rayN 选择全局代理，Clash 选择全局模式并为 GLOBAL 选好节点。管理和局域网绕过规则仍生效。测试后恢复原路由。</li>
+        <li><strong>暂停代理</strong>　关闭网络接管。客户端里选直连只会改变出站方式，封装仍可能在接管。单独配过代理的程序还需要自行关闭。</li>
+        <li><strong>只代理一个程序或容器</strong>　关闭统一接管，给该程序单独设置可访问的代理入口。普通容器里的 127.0.0.1 指向容器自身。</li>
+        <li><strong>切换客户端</strong>　先关闭原应用的接管，等它确认退出，再在另一个应用中选节点并开启。两边内置 TUN 都保持关闭。</li>
+      </ul>
     </section>
 
     <section id="network" class="guide-card">
@@ -60,7 +69,17 @@
     </section>
 
     <section id="import" class="guide-card">
-      <h2>导入节点与配置</h2>
+      <h2>从本机粘贴文本</h2>
+      <p>先点客户端里的目标输入框，再按 Ctrl + V（Mac 用 ⌘ + V）。快捷键被浏览器拦截或使用手机时，点桌面上方「粘贴文本」，把文字贴到弹窗，点「发送并粘贴」。保持目标窗口不变，确认落在正确位置后再保存。</p>
+      <p>仅支持最多 1 MiB 的纯文本。网页不持续读取剪贴板。文本会短暂进入 NAS 图形桌面的剪贴板，同一应用的其他桌面会话也可能看到。请避免粘贴无关的密码或私钥。</p>
+      <h2>添加机场订阅</h2>
+      <p>打开「导入订阅与节点」，选「机场订阅链接」，每次粘贴一条完整的 HTTP 或 HTTPS 链接并点「添加订阅」。优先使用可信来源的 HTTPS 链接。订阅链接通常含个人凭据，请勿分享或截图。</p>
+      <ul>
+        <li><strong>v2rayN</strong>　先关闭编辑弹窗，点一下主窗口的节点列表，避开搜索框。发送后到「订阅分组」确认分组，更新订阅，再选择并激活节点。已有同一链接时直接更新原分组。</li>
+        <li><strong>Clash Verge Rev</strong>　使用机场提供的 Clash / Mihomo 订阅。到「订阅」页确认下载结果并选中配置，再到「代理」页选择线路。若原版不支持快捷导入，在「订阅」的链接栏粘贴后点导入。</li>
+      </ul>
+      <p>「已发送」仅代表提交给客户端。订阅由原版客户端获取和管理，是否可用以其显示为准。未见节点时，核对链接格式、有效期和 NAS 访问订阅服务器的能力。</p>
+      <h2>单独导入节点或配置</h2>
       <p><strong>v2rayN：</strong>选择“节点分享链接（每行一条）”，粘贴 VMess、VLESS、Trojan、Shadowsocks 等原版客户端支持的链接。内容会交给原版客户端处理，请按原版窗口的结果确认导入。</p>
       <p><strong>Clash Verge Rev：</strong>选择“Clash / Mihomo YAML”，导入含 <code>proxies</code> 列表的配置，可按需包含 <code>proxy-groups</code>、<code>rules</code> 等内容。YAML 可以描述多种协议，不代表只能使用某一种节点。</p>
       <p>网页导入只提交给本 NAS 应用，不发送到在线转换服务。具体协议和参数组合以原版客户端及内核支持为准。</p>
@@ -69,13 +88,16 @@
     <section id="updates" class="guide-card">
       <h2>更新与回滚</h2>
       <table class="guide-table"><thead><tr><th>操作</th><th>范围</th></tr></thead><tbody>
-        <tr><td>右侧“检查更新／一键更新”</td><td>先查官方版本。当前已是最新时跳过下载和重启。仅独立网络组件更新时桌面保持运行，切换过程中外网可能短暂中断。</td></tr>
+        <tr><td>v2rayN 右侧“一键更新”</td><td>日常只需点这一次。核对客户端、Xray、客户端 Mihomo、sing-box 和 NAS 接管组件的官方稳定版，并下载校验默认 GeoFiles。展开「查看 6 项明细」可看各项变化。</td></tr>
+        <tr><td>v2rayN 右侧“检查更新”</td><td>仅比较 5 项程序的版本。GeoFiles 在实际更新时按内容核对。</td></tr>
+        <tr><td>Clash Verge Rev 右侧“一键更新”</td><td>检查并更新客户端和独立网络组件。</td></tr>
         <tr><td>右侧“单独更新 GeoFiles”</td><td>v2rayN 默认源适用。显示文件名和进度，失败项单独重试，全部校验通过后才替换变更的文件。桌面不重启，规则在内核下次重载时生效。</td></tr>
         <tr><td>飞牛应用中心安装新 FPK</td><td>右侧网页、密码管理、网络管理、适配及安装生命周期等封装功能</td></tr>
-        <tr><td>“回滚版本”</td><td>整包升级恢复程序和对应配置快照。仅网络组件升级时只回滚该组件。GeoFiles 单独更新不创建版本回滚点。</td></tr>
+        <tr><td>“回滚版本”</td><td>恢复程序和对应配置快照。仅网络组件升级时只回滚该组件。仅更新规则会保留原有程序回滚点。</td></tr>
       </tbody></table>
       <p>先在客户端选择可用节点。右侧更新经本机代理下载，连接失败时检查节点再重试。不要同时操作左侧原版更新和右侧更新。自定义规则源请在原版窗口更新。原版显示 18/20 时可能仍在等待剩余文件连接。</p>
-      <p>整包升级会更新客户端及随附内核和资源，桌面及外网可能短暂中断。完成后查看右侧结果、时间和网络接管状态。上游更新不会改变飞牛封装版本号。</p>
+      <p>没有变化时无需重启。只有网络组件变化时桌面保持运行。v2rayN 一键更新在客户端、内核或规则有变化时合并重载一次，桌面及外网可能短暂中断。若显示「部分完成」，说明程序已更新，规则下载失败并保留了原文件。可稍后重试。</p>
+      <p>完成后查看右侧结果、时间和网络接管状态。上游更新不会改变飞牛封装版本号。</p>
       <p>回滚前先单独保存更新后仍想保留的配置变更。完成后核对界面版本、节点、网络接管及本机和容器访问。</p>
     </section>
 

@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shutil
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -14,6 +15,7 @@ from unittest.mock import Mock, patch,AsyncMock
 try:import pwd
 except ImportError:sys.modules.setdefault('pwd',types.SimpleNamespace())
 from runtime.supervisor import Supervisor
+from runtime import client_cores, geofiles
 
 
 class TransactionTests(unittest.TestCase):
@@ -35,6 +37,19 @@ class TransactionTests(unittest.TestCase):
         s.stop_process=Mock(side_effect=lambda *args:setattr(s,'desktop',False))
         s.start_desktop=Mock(side_effect=lambda:setattr(s,'desktop',True))
         s.verify_desktop=Mock();s.sync_v2rayn_bin=Mock()
+        (s.var/'releases').mkdir()
+        s.user='fixture';s.env={}
+        self.assets={name:{'version':version} for name,version in
+                     {'client':'1.0.0','network':'1.19.34','xray':'26.12.22',
+                      'mihomo':'1.19.35','sing_box':'1.14.11'}.items()}
+        self.installed={name:self.assets[name]['version'] for name in client_cores.PROGRAMS}
+        s.core_versions=Mock(return_value=self.installed)
+        catalog=patch.object(client_cores,'catalog',return_value=self.assets)
+        self.catalog=catalog.start();self.addCleanup(catalog.stop)
+        geo=patch.object(geofiles,'run_worker',return_value=(20,0))
+        self.geo=geo.start();self.addCleanup(geo.stop)
+        chown=patch('runtime.supervisor.os.chown',create=True)
+        chown.start();self.addCleanup(chown.stop)
 
     def restore(self,snapshot):
         if self.s.profile.exists():shutil.rmtree(self.s.profile)
@@ -49,9 +64,12 @@ class TransactionTests(unittest.TestCase):
     def test_helper_only_release_change_runs_complete_transaction(self):
         self.s.current['network_core']={'path':'old-helper','version':'1.19.34'}
         staged={'path':'new-gui','version':'1.0.0','network_core':{'path':'new-helper','version':'1.19.35'}}
-        self.s.transaction=Mock()
         with patch('runtime.supervisor.updater.stage',return_value=staged):self.s.update_job()
-        self.s.transaction.assert_called_once_with(staged,self.s.sync_v2rayn_bin)
+        self.s.stop_process.assert_called_once_with('desktop')
+        self.s.sync_v2rayn_bin.assert_called_once()
+        self.assertTrue(self.s.sync_v2rayn_bin.call_args.args[-1])
+        self.assertEqual(self.s.current['path'],staged['path'])
+        self.assertEqual(self.s.current['network_core'],staged['network_core'])
         self.assertTrue(self.s.last_update['success'])
 
     def test_same_gui_and_helper_versions_do_not_stop_desktop(self):
@@ -68,8 +86,131 @@ class TransactionTests(unittest.TestCase):
             self.s.update_job()
         self.assertEqual(self.s.last_update['result'],'current')
         self.assertTrue(self.s.last_update['success'])
+        self.assertEqual(self.s.last_update['geo'],{'total':20,'changed':0})
+        self.assertEqual(set(self.s.last_update['client_cores']),set(client_cores.PROGRAMS))
+        self.geo.assert_called_once()
+        self.assertEqual(list((self.s.var/'releases').iterdir()),[])
         self.assertEqual(json.loads((self.s.private/'last-update.json').read_text(encoding='utf-8')),self.s.last_update)
         self.s.network_off.assert_not_called();self.s.stop_process.assert_not_called()
+
+    def test_check_reports_client_only_upgrade_without_downloading_rules(self):
+        self.s.current['network_core']={'version':'1.19.34'}
+        self.installed['xray']='26.11.9'
+        result=self.s.action({'action':'check_update'})
+        self.assertTrue(result['available'])
+        self.assertFalse(result['network_available'])
+        self.assertEqual(result['client_cores']['xray'],
+                         {'current':'26.11.9','latest':'26.12.22','available':True})
+        self.geo.assert_not_called();self.s.stop_process.assert_not_called()
+
+    def test_new_gui_all_three_cores_geo_and_helper_use_one_transaction(self):
+        s=self.s
+        old={key:'1.0.0' for key in self.installed}
+        s.core_versions.side_effect=[old,self.installed]
+        self.geo.return_value=(20,3)
+        staged={'path':'next','version':'1.1.0','network_core':{'path':'next-core','version':'1.19.35'}}
+        with patch.object(client_cores,'stage') as stage_cores,patch('runtime.supervisor.updater.stage',return_value=staged):
+            s.update_job()
+        self.assertEqual(s.last_update['result'],'updated')
+        self.assertTrue(all(row['available'] for row in s.last_update['client_cores'].values()))
+        self.assertEqual(s.last_update['geo'],{'total':20,'changed':3})
+        stage_cores.assert_called_once();self.geo.assert_called_once()
+        s.stop_process.assert_called_once_with('desktop');s.start_desktop.assert_called_once()
+        s.network_on.assert_called_once();s.sync_v2rayn_bin.assert_called_once()
+        self.assertEqual(s.sync_v2rayn_bin.call_args.args[2:],(3,True))
+        self.assertEqual(s.current['previous']['release']['path'],'old-release')
+        self.assertEqual(s.current['version'],'1.1.0')
+        self.assertEqual(s.network_release()['version'],'1.19.35')
+        self.assertTrue(s.active)
+
+    def test_geo_only_reloads_once_and_preserves_previous_program_snapshot(self):
+        s=self.s
+        s.current['previous']={'network_only':True,'release':{'path':'older'}}
+        self.geo.return_value=(20,1)
+        with patch('runtime.supervisor.updater.stage',return_value=None):
+            s.update_job()
+        self.assertEqual(s.current['previous']['release']['path'],'older')
+        self.assertEqual(list(s.private.glob('profile-backup-*')),[])
+        self.assertEqual(s.sync_v2rayn_bin.call_args.args[2:],(1,False))
+        s.start_desktop.assert_called_once()
+        self.assertTrue(s.active and s.last_update['success'])
+
+    def test_geo_error_and_core_change_report_partial_not_full_success(self):
+        s=self.s
+        s.core_versions.side_effect=[{**self.installed,'xray':'26.11.1'},self.installed]
+        self.geo.side_effect=geofiles.GeoError('timeout','geoip.dat')
+        with patch.object(client_cores,'stage'),patch('runtime.supervisor.updater.stage',return_value=None):
+            s.update_job()
+        self.assertEqual(s.last_update['result'],'partial')
+        self.assertFalse(s.last_update['success'])
+        self.assertIn('geoip.dat',s.last_update['error'])
+        self.assertEqual(s.sync_v2rayn_bin.call_args.args[2:],(0,False))
+        self.assertTrue(s.active)
+
+    def test_geo_error_with_no_program_change_and_custom_sources_are_explicit(self):
+        for error,result in [('timeout','failed'),('custom','custom_geo'),('conflict','failed')]:
+            with self.subTest(error=error),patch('runtime.supervisor.updater.stage',return_value=None):
+                self.geo.side_effect=geofiles.GeoError(error)
+                self.s.update_job()
+                self.assertEqual(self.s.last_update['result'],result)
+                self.s.network_off.assert_not_called();self.s.stop_process.assert_not_called()
+
+    def test_timeout_targets_unprivileged_writer_and_rolls_back(self):
+        s=self.s
+        s.sync_v2rayn_bin=Supervisor.sync_v2rayn_bin.__get__(s)
+        self.geo.return_value=(20,1)
+        with patch('runtime.supervisor.updater.stage',return_value=None), \
+            patch('runtime.supervisor.subprocess.run',
+                   side_effect=subprocess.TimeoutExpired('python',55)) as run:
+            s.update_job()
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0][0],sys.executable)
+        self.assertIn('apply',run.call_args.args[0])
+        for key,value in {'user':1,'group':1,'extra_groups':[],'timeout':55,'check':True}.items():
+            self.assertEqual(run.call_args.kwargs[key],value)
+        self.assertEqual(s.last_update['result'],'rolled_back')
+        self.assertEqual((s.profile/'nodes').read_text(),'original secret config')
+
+    def test_custom_core_refuses_update_before_download_or_restart(self):
+        self.s.core_versions.side_effect=client_cores.CustomCore()
+        with self.assertRaisesRegex(RuntimeError,'自定义内核'):
+            self.s.check_update()
+        self.s.update_job()
+        self.assertEqual(self.s.last_update['result'],'failed')
+        self.assertIn('自定义内核',self.s.last_update['error'])
+        self.catalog.assert_not_called()
+        self.s.stop_process.assert_not_called()
+
+    def test_bad_staged_core_version_never_stops_or_updates_anything(self):
+        s=self.s
+        self.installed['sing_box']='1.10.0'
+        with patch.object(client_cores,'stage'),patch('runtime.supervisor.updater.stage') as stage:
+            s.update_job()
+        self.assertEqual(s.last_update['result'],'failed')
+        self.assertIn('sing-box',s.last_update['stage'])
+        self.geo.assert_not_called();stage.assert_not_called()
+        s.network_off.assert_not_called();s.stop_process.assert_not_called()
+        self.assertEqual(list((s.var/'releases').iterdir()),[])
+
+    def test_failed_profile_install_restores_original_state_and_marks_rollback(self):
+        s=self.s
+        s.restore_profile=Mock(side_effect=self.restore)
+        self.geo.return_value=(20,3)
+        def bad_install(*_):
+            (s.profile/'nodes').write_text('changed')
+            raise ValueError('failed')
+        s.sync_v2rayn_bin.side_effect=bad_install
+        with patch('runtime.supervisor.updater.stage',return_value=None):s.update_job()
+        self.assertTrue(s.active);self.assertEqual(s.last_update['result'],'rolled_back')
+        self.assertEqual((s.profile/'nodes').read_text(),'original secret config')
+        self.assertFalse((s.private/'transaction.json').exists())
+
+    def test_clash_never_probes_or_updates_desktop_cores_or_geofiles(self):
+        self.s.app='clash'
+        with patch('runtime.supervisor.updater.stage',return_value=None):self.s.update_job()
+        self.assertEqual(self.s.last_update['result'],'current')
+        self.catalog.assert_not_called();self.geo.assert_not_called()
+        self.s.core_versions.assert_not_called();self.s.sync_v2rayn_bin.assert_not_called()
 
     def test_failure_is_sanitized_keeps_stage_and_records_unchanged_version(self):
         def fail(*args,**kwargs):

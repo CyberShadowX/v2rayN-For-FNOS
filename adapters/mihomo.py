@@ -76,7 +76,8 @@ def _open_regular(path: Path):
     return stream
 
 
-def _binary_metadata(path: Path) -> dict[str, Any]:
+def validate_amd64(path: Path) -> dict[str, Any]:
+    """Validate an amd64 ELF executable or shared library without executing it."""
     with _open_regular(path) as stream:
         metadata = os.fstat(stream.fileno())
         if not 64 <= metadata.st_size <= MAX_UNPACKED_SIZE:
@@ -118,7 +119,7 @@ def probe(app_root: str | os.PathLike[str]) -> dict[str, Any]:
     if not binary.is_file() or _is_link(binary):
         raise ValueError("Mihomo runtime is missing its regular native binary")
     return {"repository": REPOSITORY, "root": str(root), "executable": str(binary),
-            **_binary_metadata(binary)}
+            **validate_amd64(binary)}
 
 
 def extract(archive_path: str | os.PathLike[str], destination: str | os.PathLike[str]) -> dict[str, Any]:
@@ -174,7 +175,7 @@ def extract(archive_path: str | os.PathLike[str], destination: str | os.PathLike
                     raise ValueError("Truncated or changed Mihomo gzip stream")
                 output.flush()
                 os.fsync(output.fileno())
-            _binary_metadata(temporary)
+            validate_amd64(temporary)
             temporary.chmod(0o755)
             if any(entry != temporary for entry in root.iterdir()):
                 raise ValueError("Mihomo extraction directory acquired an unexpected file")
